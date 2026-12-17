@@ -197,7 +197,8 @@ def test_resolver_and_protected_files_untouched():
         "app/src/main/java/com/nada/app/ShareCatcherActivity.kt",
         # 1.63 owns the trilingual WebView work, and 1.73 owns responsive
         # About-card wrapping, so styles.css is no longer protected here.
-        "signing/nada.jks",
+        # 1.86 removed the committed keystore; signing now comes from
+        # GitHub Actions secrets, so there is no key file to protect.
     }
     assert protected.isdisjoint(changed), sorted(protected & set(changed))
 

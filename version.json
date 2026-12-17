@@ -1,6 +1,6 @@
 {
-  "version": "1.85",
-  "versionCode": 85,
+  "version": "1.86",
+  "versionCode": 86,
   "apkUrl": "https://github.com/f0uri/nada/releases/latest/download/nada-debug.apk",
-  "changelog": "IG SAVE 1.85: extracts profile bios separately from count metadata, fills missing profile counts from page data, recognizes Arabic count formats, and adds checks for key interface button handlers."
+  "changelog": "IG SAVE 1.86: rotates the release signing key and keeps the signing credentials out of the repository. Builds from before 1.86 use the old key, so uninstall the old app once and install this APK fresh."
 }

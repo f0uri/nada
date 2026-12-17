@@ -75,16 +75,35 @@ jobs:
         with:
           gradle-version: "9.3.1"
 
-      - name: Use stable signing key
+      - name: Restore signing keystore from secrets
         shell: bash
+        env:
+          NADA_KEYSTORE_BASE64: ${{ secrets.NADA_KEYSTORE_BASE64 }}
+          NADA_KEYSTORE_PASSWORD: ${{ secrets.NADA_KEYSTORE_PASSWORD }}
+          NADA_KEY_ALIAS: ${{ secrets.NADA_KEY_ALIAS }}
         run: |
           set -euo pipefail
-          if [ -f ./signing/nada.jks ]; then
-            echo "Stable app signing key is present."
-          else
-            echo "ERROR: signing/nada.jks is missing."
+          if [ -z "${NADA_KEYSTORE_BASE64:-}" ]; then
+            echo "ERROR: the NADA_KEYSTORE_BASE64 repository secret is not set."
             exit 1
           fi
+          if [ -z "${NADA_KEYSTORE_PASSWORD:-}" ]; then
+            echo "ERROR: the NADA_KEYSTORE_PASSWORD repository secret is not set."
+            exit 1
+          fi
+          if [ -z "${NADA_KEY_ALIAS:-}" ]; then
+            echo "ERROR: the NADA_KEY_ALIAS repository secret is not set."
+            exit 1
+          fi
+          mkdir -p signing
+          printf '%s' "${NADA_KEYSTORE_BASE64}" | base64 --decode > signing/nada.jks
+          if [ ! -s signing/nada.jks ]; then
+            echo "ERROR: the decoded signing keystore is empty."
+            exit 1
+          fi
+          keytool -list -keystore signing/nada.jks -alias "${NADA_KEY_ALIAS}" -storepass "${NADA_KEYSTORE_PASSWORD}" > /dev/null
+          echo "Signing keystore restored from repository secrets."
+          echo "NADA_KEYSTORE_PATH=${PWD}/signing/nada.jks" >> "${GITHUB_ENV}"
 
       - name: Offline contract tests
         shell: bash
@@ -95,6 +114,10 @@ jobs:
 
       - name: Build debug APK
         shell: bash
+        env:
+          NADA_KEYSTORE_PASSWORD: ${{ secrets.NADA_KEYSTORE_PASSWORD }}
+          NADA_KEY_ALIAS: ${{ secrets.NADA_KEY_ALIAS }}
+          NADA_KEY_PASSWORD: ${{ secrets.NADA_KEY_PASSWORD }}
         run: |
           set -o pipefail
           gradle :app:assembleDebug --stacktrace --no-daemon 2>&1 | tee "${RUNNER_TEMP}/gradle-build.log"
@@ -152,6 +175,18 @@ jobs:
           fi
           echo "Verified debug APK: ${expected}"
           echo "apk_path=${expected}" >> "${GITHUB_OUTPUT}"
+
+      - name: Verify APK signer
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_root="${ANDROID_SDK_ROOT:-$ANDROID_HOME}"
+          apksigner="$(find "${sdk_root}/build-tools" -maxdepth 2 -name apksigner -type f 2>/dev/null | sort | tail -n 1)"
+          if [ -z "${apksigner}" ]; then
+            echo "ERROR: apksigner was not found in the Android SDK build-tools."
+            exit 1
+          fi
+          "${apksigner}" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload debug APK artifact
         id: upload_apk
@@ -238,7 +273,7 @@ jobs:
 
           The APK is intended for testing.
           The APK is not a Play Store production release.
-          The APK is signed with the stable IG SAVE key so updates install over previous builds.
+          The APK is signed with the project release key, which is supplied to the build from GitHub Actions secrets and is never stored in the repository.
           EOF
           )"
           gh release create "${tag}" \

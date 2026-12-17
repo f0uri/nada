@@ -10,26 +10,40 @@ android {
         applicationId = "com.nada.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 85
-        versionName = "1.85"
+        versionCode = 86
+        versionName = "1.86"
         multiDexEnabled = true
     }
 
     signingConfigs {
         getByName("debug") {
-            val stable = rootProject.file("signing/nada.jks")
-            val fallback = rootProject.file("debug.keystore")
-            val chosen = if (stable.exists()) stable else fallback
-            if (chosen.exists()) {
-                storeFile = chosen
-                if (chosen.name.endsWith(".jks")) {
-                    storePassword = "NadaIgSave2026x"
-                    keyAlias = "nada"
-                    keyPassword = "NadaIgSave2026x"
-                } else {
+            // Signing credentials come from the environment (GitHub Actions secrets).
+            // No keystore or password is stored in the repository.
+            val envKeystore = System.getenv("NADA_KEYSTORE_PATH")
+            val envStorePassword = System.getenv("NADA_KEYSTORE_PASSWORD")
+            val envKeyAlias = System.getenv("NADA_KEY_ALIAS")
+            val envKeyPassword = System.getenv("NADA_KEY_PASSWORD")
+            val releaseKeystore = if (!envKeystore.isNullOrBlank()) {
+                rootProject.file(envKeystore)
+            } else {
+                rootProject.file("signing/nada.jks")
+            }
+            val debugFallback = rootProject.file("debug.keystore")
+            when {
+                releaseKeystore.exists() && !envStorePassword.isNullOrBlank() && !envKeyAlias.isNullOrBlank() -> {
+                    storeFile = releaseKeystore
+                    storePassword = envStorePassword
+                    keyAlias = envKeyAlias
+                    keyPassword = envKeyPassword?.takeIf { it.isNotBlank() } ?: envStorePassword
+                }
+                debugFallback.exists() -> {
+                    storeFile = debugFallback
                     storePassword = "android"
                     keyAlias = "androiddebugkey"
                     keyPassword = "android"
+                }
+                else -> {
+                    logger.warn("No signing keystore configured; debug builds need NADA_KEYSTORE_PATH and NADA_KEYSTORE_PASSWORD.")
                 }
             }
         }

@@ -266,18 +266,45 @@ def test_protected_files_untouched():
         # 1.68/1.71 own the download pipeline and listnr-first fallback.
         # 1.63 owns the trilingual WebView work, and 1.73 owns responsive
         # About-card wrapping, so styles.css is no longer protected here.
-        "signing/nada.jks",
+        # 1.86 removed the committed keystore; signing now comes from
+        # GitHub Actions secrets, so there is no key file to protect.
     }
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_85():
+def test_version_bumped_to_86():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 85" in gradle
-    assert 'versionName = "1.85"' in gradle
+    assert "versionCode = 86" in gradle
+    assert 'versionName = "1.86"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.85"
-    assert manifest["versionCode"] == 85
+    assert manifest["version"] == "1.86"
+    assert manifest["versionCode"] == 86
+
+
+def test_signing_credentials_are_not_in_the_repository():
+    """1.86: the release key leaked in the tree, so it is rotated and gone.
+
+    No keystore file may be committed, the Gradle file must not carry a
+    password, and the workflow must take the key from repository secrets.
+    """
+    tracked = subprocess.run(
+        ["git", "ls-files"], cwd=ROOT, capture_output=True, text=True, check=True,
+    ).stdout.split()
+    keystores = [p for p in tracked if p.endswith((".jks", ".keystore", ".p12"))]
+    assert keystores == []
+    gradle = read(ROOT / "app" / "build.gradle.kts")
+    assert "NadaIgSave2026x" not in gradle
+    # The only literal passwords left are Gradle's public debug defaults.
+    assert re.findall(r'(?:store|key)Password = "([^"]*)"', gradle) == ["android", "android"]
+    assert 'System.getenv("NADA_KEYSTORE_PASSWORD")' in gradle
+    workflow = read(ROOT / ".github" / "workflows" / "build-apk.yml")
+    for secret in (
+        "secrets.NADA_KEYSTORE_BASE64",
+        "secrets.NADA_KEYSTORE_PASSWORD",
+        "secrets.NADA_KEY_ALIAS",
+        "secrets.NADA_KEY_PASSWORD",
+    ):
+        assert secret in workflow
 
 
 # ---------------------------------------------------------------------------

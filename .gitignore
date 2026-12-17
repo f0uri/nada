@@ -18,3 +18,5 @@ local.properties
 *.iml
 .cxx/
 .cache/
+*.jks
+/signing/
