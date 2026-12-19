@@ -114,7 +114,9 @@ class MainActivity : AppCompatActivity() {
         web.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return@setDownloadListener
             val host = parsed.host.orEmpty()
-            if (host != "127.0.0.1" && host != "localhost") return@setDownloadListener
+            if (host != "127.0.0.1" && host != "localhost" && !SourceWebActivity.allowedHost(host)) {
+                return@setDownloadListener
+            }
             val name = URLUtil.guessFileName(url, contentDisposition, mimeType)
                 .replace(Regex("[^A-Za-z0-9._-]"), "_")
                 .ifBlank { "nada.bin" }
@@ -199,6 +201,43 @@ class MainActivity : AppCompatActivity() {
     }
 
     inner class StoryBridge {
+        /**
+         * Open one of the free sources that only answers a real browser.
+         * owlglance (stories + highlights, 3 free lookups a day) and dumpor
+         * (full-resolution stories) cannot be called from the app itself, so
+         * the page runs in its own WebView and the app only takes the media
+         * URLs the page has already loaded.
+         */
+        @JavascriptInterface
+        fun openSource(username: String, source: String) {
+            val name = username.trim().trimStart('@')
+            if (name.isBlank()) return
+            runOnUiThread {
+                StorySink.handler = { urls, src, user ->
+                    runOnUiThread { deliverStories(urls, src, user) }
+                }
+                runCatching { startActivity(SourceWebActivity.intent(this@MainActivity, name, source)) }
+            }
+        }
+
+        @JavascriptInterface
+        fun downloadUrl(url: String, name: String) {
+            val parsed = runCatching { Uri.parse(url) }.getOrNull() ?: return
+            val host = parsed.host.orEmpty()
+            if (!SourceWebActivity.allowedHost(host)) return
+            val fileName = name.replace(Regex("[^A-Za-z0-9._-]"), "_").ifBlank { "ig-save.bin" }
+            runOnUiThread {
+                val request = DownloadManager.Request(parsed)
+                    .addRequestHeader("User-Agent", SourceWebActivity.HARVEST_UA)
+                    .setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    .setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                    .setTitle(fileName)
+                val manager = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                manager.enqueue(request)
+                Toast.makeText(this@MainActivity, fileName, Toast.LENGTH_SHORT).show()
+            }
+        }
+
         @JavascriptInterface
         fun requestStories(userId: String, username: String) {
             val id = userId.filter { it.isDigit() }.take(20)
@@ -446,10 +485,14 @@ class MainActivity : AppCompatActivity() {
             .joinToString("; ")
     }
 
-    private fun deliverStories(stories: JSONArray) {
+    private fun deliverStories(stories: JSONArray, source: String = "instagram", username: String = "") {
         if (!::web.isInitialized || !pageReady) return
-        val payload = JSONObject.quote(stories.toString())
-        web.evaluateJavascript("window.nadaStoriesReady && window.nadaStoriesReady($payload)", null)
+        val payload = JSONObject()
+            .put("source", source)
+            .put("username", username)
+            .put("items", stories)
+        val quoted = JSONObject.quote(payload.toString())
+        web.evaluateJavascript("window.nadaStoriesReady && window.nadaStoriesReady($quoted)", null)
     }
 
     override fun onResume() {
@@ -529,6 +572,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     override fun onDestroy() {
+        StorySink.handler = null
         AppUpdateManager.get(this).onHostDestroyed(this)
         banner?.destroy()
         banner = null

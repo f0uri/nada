@@ -77,6 +77,12 @@
         </activity>
 
         <activity
+            android:name=".SourceWebActivity"
+            android:exported="false"
+            android:label="@string/app_name"
+            android:theme="@style/Theme.Nada" />
+
+        <activity
             android:name=".QuickSaveActivity"
             android:excludeFromRecents="true"
             android:exported="false"
