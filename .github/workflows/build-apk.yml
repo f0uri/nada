@@ -105,6 +105,19 @@ jobs:
           echo "Signing keystore restored from repository secrets."
           echo "NADA_KEYSTORE_PATH=${PWD}/signing/nada.jks" >> "${GITHUB_ENV}"
 
+      - name: Check the token signing secret
+        shell: bash
+        env:
+          NADA_IG_SECRET: ${{ secrets.NADA_IG_SECRET }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NADA_IG_SECRET:-}" ]; then
+            echo "ERROR: the NADA_IG_SECRET repository secret is not set. The app signs its media"
+            echo "URLs with it; without it every token would be signed with an empty key."
+            exit 1
+          fi
+          echo "Token signing secret present (${#NADA_IG_SECRET} characters)."
+
       - name: Offline contract tests
         shell: bash
         run: |
@@ -115,6 +128,7 @@ jobs:
       - name: Build debug APK
         shell: bash
         env:
+          NADA_IG_SECRET: ${{ secrets.NADA_IG_SECRET }}
           NADA_KEYSTORE_PASSWORD: ${{ secrets.NADA_KEYSTORE_PASSWORD }}
           NADA_KEY_ALIAS: ${{ secrets.NADA_KEY_ALIAS }}
           NADA_KEY_PASSWORD: ${{ secrets.NADA_KEY_PASSWORD }}
