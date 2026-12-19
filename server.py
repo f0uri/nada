@@ -53,6 +53,12 @@ IG_MOBILE_UA = (
     "Instagram 192.168.2.5.74 Android (31/12; 420dpi; 1080x2130; "
     "Xiaomi; M2101K6G; alioth; qcom; en_US; 376229147)"
 )
+# The desktop page carries the profile object (biography, bio links, counts,
+# verified, private, posts); the mobile page usually carries meta tags only.
+DESKTOP_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
 
 URL_RE = re.compile(
     r"(?:https?://)?(?:www\.|m\.|l\.)?(?:instagram\.com|instagr\.am)"
@@ -193,50 +199,85 @@ class InstagramSession:
         return None
 
     async def profile_from_html(self, username: str) -> dict[str, Any]:
-        page = await self.client.get(
-            f"https://www.instagram.com/{username}/",
-            headers={"referer": "https://www.instagram.com/"},
-        )
-        if page.status_code == 429:
-            raise HTTPException(429, "rate")
-        if page.status_code >= 400:
+        page = None
+        for agent in (DESKTOP_UA, UA):
+            try:
+                response = await self.client.get(
+                    f"https://www.instagram.com/{username}/",
+                    headers={"referer": "https://www.instagram.com/", "User-Agent": agent},
+                )
+            except httpx.HTTPError:
+                continue
+            if response.status_code == 429:
+                raise HTTPException(429, "rate")
+            if response.status_code >= 400:
+                continue
+            page = response
+            # The desktop page carries the profile object; the mobile page often
+            # only carries the meta tags, so keep looking when it is missing.
+            if extract_page_profile(response.text or ""):
+                break
+        if page is None:
             raise HTTPException(404, "missing")
         html = page.text or ""
-        if is_login_wall(html):
-            raise HTTPException(404, "blocked")
         decoded = decode_entities(html)
+        embedded = extract_page_profile(html)
         pic = re.search(r'property="og:image" content="([^"]+)"', decoded)
         title = re.search(r'property="og:title" content="([^"]+)"', decoded)
-        desc = re.search(r'property="og:description" content="([^"]+)"', decoded)
-        hd = re.search(r'"profile_pic_url_hd":"((?:\\.|[^"\\])*)"', html)
-        if not pic and not hd and not title:
-            raise HTTPException(404, "missing")
+        desc = re.search(r'property="og:description" content="([^"]*)"', decoded)
+        meta = re.search(r'name="description" content="([^"]*)"', decoded)
+        if not pic and not title and not embedded:
+            raise HTTPException(404, "blocked" if is_login_wall(html) else "missing")
         raw_title = decode_entities(title.group(1)) if title else ""
         name = re.sub(r"\s*[•·].*$", "", raw_title)
         name = re.sub(r"\s*\(@?[^)]*\)\s*", "", name)
         name = re.sub(r"Instagram photos and videos", "", name, flags=re.I).strip() or username
         raw_desc = decode_entities(desc.group(1)) if desc else ""
-        uid = extract_html_user_id(html) or extract_html_user_id(decoded)
-        avatar = ""
-        if hd:
-            avatar = unescape_ig(hd.group(1))
-        elif pic:
-            avatar = pic.group(1).replace("&amp;", "&")
+        counts = profile_counts(raw_desc)
+        bio = ""
+        for candidate in (
+            embedded.get("biography"),
+            extract_og_bio(decode_entities(meta.group(1))) if meta else "",
+            extract_html_bio(html),
+        ):
+            text = (candidate or "").strip()
+            if text and not is_generic_bio(text) and not is_profile_stats_text(text):
+                bio = text
+                break
+        avatar = embedded.get("profile_pic_url") or ""
+        if not avatar:
+            hd = re.search(r'"profile_pic_url_hd":"((?:\\.|[^"\\])*)"', html)
+            avatar = unescape_ig(hd.group(1)) if hd else ""
+        if not avatar and pic:
+            avatar = decode_entities(pic.group(1))
+        uid = embedded.get("pk") or extract_html_user_id(html) or extract_html_user_id(decoded)
+        followers = embedded.get("follower_count")
+        following = embedded.get("following_count")
+        media = embedded.get("media_count")
         return {
-            "username": username,
-            "full_name": name,
-            "biography": extract_html_bio(html) or extract_html_bio(decoded),
+            "username": embedded.get("username") or username,
+            "full_name": embedded.get("full_name") or name,
+            "biography": bio,
             "profile_pic_url_hd": avatar,
-            "follower_count": parse_og_stat(raw_desc, "Followers"),
-            "following_count": parse_og_stat(raw_desc, "Following"),
-            "media_count": parse_og_stat(raw_desc, "Posts"),
+            "follower_count": followers if followers is not None else counts["followers"],
+            "following_count": following if following is not None else counts["following"],
+            "media_count": media if media is not None else counts["posts"],
             "id": uid,
             "pk": uid,
+            "is_private": embedded.get("is_private"),
+            "is_verified": embedded.get("is_verified"),
+            "external_url": embedded.get("external_url"),
+            "category_name": embedded.get("category_name"),
+            "is_business_account": embedded.get("is_business_account"),
+            "is_professional_account": embedded.get("is_professional_account"),
+            "bio_links": embedded.get("bio_links") or [],
+            "_page_posts": extract_page_posts(html),
         }
 
 
     async def enrich_profile(self, user: dict[str, Any]) -> dict[str, Any]:
-        user["biography"] = compose_profile_bio(user)
+        # The bio stays the bio; external links are carried in their own field.
+        user["biography"] = extract_user_bio(user)
         return user
 
     async def listnr_video(self, post_url: str) -> dict[str, Any]:
@@ -402,15 +443,61 @@ def decode_entities(value: str) -> str:
 
 
 GENERIC_BIO_RE = re.compile(
-    r"^(See Instagram photos and videos|Create an account or log in)\b",
+    r"^(See Instagram photos and videos|Create an account or log in"
+    r"|يمكنك مشاهدة الصور ومقاطع الفيديو|شاهد الصور ومقاطع الفيديو"
+    r"|Regardez des photos et vidéos|Voir les photos et vidéos|Mira fotos y videos)\b",
     re.I,
 )
+
+# Count labels as Instagram writes them. Arabic uses "متابع" for followers and
+# "متابعة" for following, and prints the number either before the label
+# ("13K من المتابعين") or after it ("متابعة 836").
+COUNT_NUM = r"[0-9٠-٩][0-9٠-٩.,٬٫]*(?:\s*(?:[KMB]|ألف|آلاف|مليون|مليار))?"
+COUNT_LABELS = {
+    "followers": r"(?:followers?|متابع(?:ون|ين|ات)?|المتابع(?:ون|ين|ات)?|abonnés?|seguidores)",
+    "following": r"(?:following|يتابع(?:ون)?|أتابع|متابعة|abonnements?|seguidos)",
+    "posts": r"(?:posts?|منشور(?:ات)?|المنشور(?:ات)?|publications?|publicaciones)",
+}
 PROFILE_STAT_RE = re.compile(
-    r"([0-9٠-٩][0-9٠-٩.,٬٫]*(?:\s*(?:[KMB]|ألف|مليون|مليار))?)\s*"
-    r"(followers?|following|posts?|متابع(?:ون|ين|ات)?|يتابع(?:ون)?|أتابع|منشور(?:ات)?|"
-    r"abonnés?|abonnements?|publications?|seguidores|seguidos)",
+    rf"({COUNT_NUM})\s*(?:من\s+)?(?:{COUNT_LABELS['followers']}|{COUNT_LABELS['following']}|{COUNT_LABELS['posts']})",
     re.I,
 )
+ARABIC_MARKS_RE = re.compile("[\u064b-\u0652\u0670\u200e\u200f\u202a-\u202e]")
+
+
+def parse_count_value(raw: str) -> int | None:
+    text = (raw or "").translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٬٫", "0123456789,."))
+    text = text.replace(",", "").replace(" ", "").upper()
+    match = re.match(r"^([\d.]+)([KMB]|ألف|آلاف|مليون|مليار)?$", text)
+    if not match:
+        return None
+    try:
+        base = float(match.group(1))
+    except ValueError:
+        return None
+    mul = {
+        "K": 1_000, "ألف": 1_000, "آلاف": 1_000,
+        "M": 1_000_000, "مليون": 1_000_000,
+        "B": 1_000_000_000, "مليار": 1_000_000_000,
+    }.get(match.group(2) or "", 1)
+    return int(round(base * mul))
+
+
+def profile_counts(text: str) -> dict[str, int | None]:
+    """posts/followers/following from a profile description, number before or after the label."""
+    flat = ARABIC_MARKS_RE.sub("", text or "")
+    out: dict[str, int | None] = {}
+    for kind, labels in COUNT_LABELS.items():
+        value = None
+        before = re.search(rf"(?<![0-9٠-٩])({COUNT_NUM})\s*(?:من\s+)?{labels}", flat, re.I)
+        if before:
+            value = parse_count_value(before.group(1))
+        else:
+            after = re.search(rf"{labels}\s*[:：]?\s*({COUNT_NUM})", flat, re.I)
+            if after:
+                value = parse_count_value(after.group(1))
+        out[kind] = value
+    return out
 INSTAGRAM_QUOTE_RE = re.compile(r"on Instagram:\s*[\"“](.*)[\"”]\s*$", re.I | re.S)
 POSTS_TAIL_RE = re.compile(r"Posts\s*[-–—]\s*(.+)$", re.I | re.S)
 LOGIN_SLOGAN = "create an account or log in to instagram"
@@ -436,7 +523,17 @@ def unescape_ig(value: str) -> str:
             lambda m: chr(int(m.group(1), 16)),
             text,
         )
-    return decode_entities(text).strip()
+    return _join_surrogates(decode_entities(text).strip())
+
+
+def _join_surrogates(text: str) -> str:
+    """Emoji arrive as \\ud83c\\udf31 pairs; join them so UTF-8 can carry them."""
+    if not any("\ud800" <= char <= "\udfff" for char in text):
+        return text
+    try:
+        return text.encode("utf-16", "surrogatepass").decode("utf-16")
+    except UnicodeError:
+        return text
 
 
 def is_generic_bio(text: str) -> bool:
@@ -449,20 +546,11 @@ def is_generic_bio(text: str) -> bool:
 
 
 def is_profile_stats_text(text: str) -> bool:
-    matches = list(PROFILE_STAT_RE.finditer(text or ""))
-    kinds = set()
-    for match in matches:
-        label = match.group(2).lower()
-        if label.startswith(("follower", "متابع", "abonné", "seguidores")):
-            kinds.add("followers")
-        elif label.startswith(("following", "يتابع", "abonnement", "seguidos")):
-            kinds.add("following")
-        else:
-            kinds.add("posts")
-    if len(kinds) >= 2:
+    found = [kind for kind, value in profile_counts(text).items() if value is not None]
+    if len(found) >= 2:
         return True
     residue = PROFILE_STAT_RE.sub("", text or "").strip(" ,،·|-–")
-    return len(matches) == 1 and not residue
+    return len(found) == 1 and not residue
 
 
 def is_login_wall(html: str) -> bool:
@@ -523,10 +611,19 @@ def extract_og_bio(desc: str) -> str:
     text = decode_entities(desc or "").strip()
     if not text:
         return ""
-    quoted = INSTAGRAM_QUOTE_RE.search(text)
+    body = text
+    parts = re.split(r"\s+[-–—]\s+", text, maxsplit=1)
+    if len(parts) == 2 and any(value is not None for value in profile_counts(parts[0]).values()):
+        # "13K Followers, 836 Following, 3 Posts - <the rest>"
+        body = parts[1].strip()
+    quoted = INSTAGRAM_QUOTE_RE.search(body)
     if quoted:
-        inner = decode_entities(quoted.group(1)).strip()
+        inner = decode_entities(quoted.group(1)).strip().strip("\u200e\u200f")
         return "" if is_generic_bio(inner) or is_profile_stats_text(inner) else inner
+    if is_generic_bio(body) or is_profile_stats_text(body):
+        return ""
+    if re.match(r".+\(@?[\w.]+\)\s*(on|على)\s+Instagram$", body, re.I):
+        return ""
     if is_profile_stats_text(text):
         return ""
     tail = POSTS_TAIL_RE.search(text)
@@ -581,6 +678,90 @@ def extract_html_user_id(html: str) -> str:
     return ""
 
 
+def _json_str(html: str, key: str) -> str | None:
+    match = re.search(rf'"{key}":"((?:\\.|[^"\\])*)"', html or "")
+    if not match:
+        return None
+    return unescape_ig(match.group(1)) or None
+
+
+def _json_num(html: str, key: str) -> int | None:
+    match = re.search(rf'"{key}":(\d+)', html or "")
+    return int(match.group(1)) if match else None
+
+
+def _json_bool(html: str, key: str) -> bool | None:
+    match = re.search(rf'"{key}":(true|false)', html or "")
+    return None if not match else match.group(1) == "true"
+
+
+def extract_page_profile(html: str) -> dict[str, Any]:
+    """The profile object Instagram embeds in the logged-out profile page."""
+    source = html or ""
+    if '"biography"' not in source and '"full_name"' not in source:
+        return {}
+    links: list[dict[str, str]] = []
+    block = re.search(r'"bio_links":\[(.*?)\]', source, re.S)
+    if block:
+        for item in re.finditer(r"\{([^{}]*)\}", block.group(1)):
+            body = item.group(1)
+            url = re.search(r'"url":"((?:\\.|[^"\\])*)"', body)
+            title = re.search(r'"title":"((?:\\.|[^"\\])*)"', body)
+            clean = unescape_ig(url.group(1)) if url else ""
+            if clean.startswith("http"):
+                links.append({"title": unescape_ig(title.group(1)) if title else "", "url": clean})
+    return {
+        "username": _json_str(source, "username"),
+        "full_name": _json_str(source, "full_name"),
+        "biography": _json_str(source, "biography"),
+        "profile_pic_url": _json_str(source, "profile_pic_url"),
+        "is_private": _json_bool(source, "is_private"),
+        "is_verified": _json_bool(source, "is_verified"),
+        "follower_count": _json_num(source, "follower_count"),
+        "following_count": _json_num(source, "following_count"),
+        "media_count": _json_num(source, "media_count") or _json_num(source, "all_media_count"),
+        "external_url": _json_str(source, "external_url"),
+        "category_name": _json_str(source, "category_name"),
+        "is_business_account": _json_bool(source, "is_business_account"),
+        "is_professional_account": _json_bool(source, "is_professional_account"),
+        "bio_links": links,
+        "pk": _json_str(source, "pk") or _json_str(source, "id"),
+    }
+
+
+def extract_page_posts(html: str) -> list[dict[str, Any]]:
+    """Grid items from the posts Instagram preloads on the profile page."""
+    source = html or ""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for chunk in re.split(r'"__typename":"XIGPolaris', source)[1:]:
+        code = re.search(r'"code":"([A-Za-z0-9_-]{5,20})"', chunk)
+        if not code or re.fullmatch(r"[a-z]{2}_[A-Z]{2}", code.group(1)):
+            continue
+        shortcode = code.group(1)
+        if shortcode in seen:
+            continue
+        media_type = re.search(r'"media_type":(\d+)', chunk)
+        product = re.search(r'"product_type":"([a-z_]+)"', chunk)
+        preview = re.search(r'"display_uri":"((?:\\.|[^"\\])*)"', chunk)
+        kind = "photo"
+        if (product and product.group(1) == "clips") or (media_type and media_type.group(1) == "2"):
+            kind = "reel"
+        elif media_type and media_type.group(1) == "8":
+            kind = "carousel"
+        item = pack_grid_item({"code": shortcode, "media_type": int(media_type.group(1)) if media_type else None,
+                               "product_type": product.group(1) if product else ""})
+        if item is None:
+            continue
+        if preview:
+            uri = unescape_ig(preview.group(1))
+            item["preview"] = sign_url(uri) if host_ok(uri) else None
+        item["kind"] = kind
+        seen.add(shortcode)
+        out.append(item)
+    return out
+
+
 def merge_profile_user(user: dict[str, Any], extra: dict[str, Any]) -> None:
     if not extract_user_bio(user):
         bio = extract_user_bio(extra)
@@ -617,25 +798,10 @@ def merge_profile_user(user: dict[str, Any], extra: dict[str, Any]) -> None:
 
 
 def parse_og_stat(desc: str, label: str) -> int | None:
-    labels = {
-        "Followers": r"Followers?|متابع(?:ون|ين|ات)?|abonnés?|seguidores",
-        "Following": r"Following|يتابع(?:ون)?|أتابع|abonnements?|seguidos",
-        "Posts": r"Posts?|منشور(?:ات)?|publications?",
-    }.get(label, re.escape(label))
-    m = re.search(rf"([0-9٠-٩][0-9٠-٩.,٬٫]*(?:\s*(?:[KMB]|ألف|مليون|مليار))?)\s*(?:{labels})", desc or "", re.I)
-    if not m:
+    kind = {"Followers": "followers", "Following": "following", "Posts": "posts"}.get(label)
+    if not kind:
         return None
-    raw = m.group(1).translate(str.maketrans("٠١٢٣٤٥٦٧٨٩٬٫", "0123456789,.")).replace(",", "").replace(" ", "").upper()
-    n = re.match(r"^([\d.]+)([KMB]|ألف|مليون|مليار)?$", raw)
-    if not n:
-        return None
-    base = float(n.group(1))
-    mul = {
-        "K": 1_000, "ألف": 1_000,
-        "M": 1_000_000, "مليون": 1_000_000,
-        "B": 1_000_000_000, "مليار": 1_000_000_000,
-    }.get(n.group(2) or "", 1)
-    return int(base * mul)
+    return profile_counts(desc).get(kind)
 
 
 def parse_username(raw: str) -> str:
@@ -667,18 +833,47 @@ def pack_profile(user: dict[str, Any]) -> dict[str, Any]:
     posts = (user.get("edge_owner_to_timeline_media") or {}).get("count")
     if posts is None:
         posts = user.get("media_count")
+    private = user.get("is_private")
+    verified = user.get("is_verified")
+    account_type = None
+    if user.get("is_business_account"):
+        account_type = "business"
+    elif user.get("is_professional_account"):
+        account_type = "creator"
+    raw_type = str(user.get("account_type") or "").lower()
+    if raw_type in ("business", "creator", "personal"):
+        account_type = raw_type
+    category = user.get("category_name") or user.get("business_category_name") or None
+    links: list[dict[str, str]] = []
+    seen: set[str] = set()
+    external = str(user.get("external_url") or "").strip()
+    if external:
+        seen.add(external)
+        links.append({"title": "", "url": external})
+    for item in user.get("bio_links") or []:
+        if not isinstance(item, dict):
+            continue
+        url = str(item.get("url") or "").strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        links.append({"title": str(item.get("title") or "").strip(), "url": url})
     return {
         "ok": True,
         "username": user.get("username") or "",
         "name": user.get("full_name") or "",
-        "bio": compose_profile_bio(user),
-        "private": bool(user.get("is_private")),
+        "bio": extract_user_bio(user),
+        "private": None if private is None else bool(private),
+        "verified": None if verified is None else bool(verified),
+        "account_type": account_type,
+        "category": category,
+        "bio_links": links,
         "followers": followers,
         "following": following,
         "post_count": posts,
         "avatar": sign_url(avatar) if avatar and host_ok(avatar) else None,
         "stories": [],
-        "posts": [],
+        "posts": user.get("_page_posts") or [],
         "user_id": str(user.get("id") or user.get("pk") or ""),
         "cursor": "",
     }
@@ -977,10 +1172,11 @@ async def profile(payload: ProfileIn, request: Request):
     packed["stories"] = []
     try:
         grid, cursor = await ig.user_posts(user)
+    except Exception:
+        grid, cursor = [], ""
+    if grid:
         packed["posts"] = grid
         packed["cursor"] = cursor
-    except Exception:
-        packed["posts"] = []
     return packed
 
 

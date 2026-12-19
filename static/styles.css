@@ -1039,3 +1039,45 @@ html[data-theme="dark"] .dhikr {
     transition: none !important;
   }
 }
+
+.profile-id { color: var(--soft);
+  font-size: 11.5px;
+  letter-spacing: .2px;
+  margin: -8px 0 10px;
+  direction: ltr; }
+.profile-badges { display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  justify-content: center;
+  margin: 0 0 12px; }
+.profile-badge { font-size: 11.5px;
+  font-weight: 600;
+  color: var(--muted);
+  background: var(--stat);
+  border-radius: 999px;
+  padding: 4px 10px;
+  box-shadow: inset 0 0 0 1px var(--line); }
+.profile-badge.ok { color: #1f7a3d; }
+.profile-badge.soft { color: var(--soft); font-weight: 500; }
+.profile-links { display: grid;
+  gap: 6px;
+  margin: 0 4px 12px; }
+.profile-link { display: block;
+  width: 100%;
+  text-align: start;
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--stat);
+  border: 0;
+  border-radius: 14px;
+  padding: 10px 12px;
+  box-shadow: inset 0 0 0 1px var(--line);
+  overflow-wrap: anywhere;
+  word-break: break-word;
+  cursor: pointer; }
+.profile-link:active { transform: scale(0.99); }
+html[dir="rtl"] .field input { text-align: right; }
+.field { gap: 10px; }
+.field-clear { margin-inline-end: 2px; }
+#profileGo { flex: none; padding: 8px 14px; min-height: 34px; }

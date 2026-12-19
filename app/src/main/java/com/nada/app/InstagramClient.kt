@@ -620,18 +620,43 @@ class InstagramClient {
         val followers = profileCount(user, "edge_followed_by", "follower_count")
         val following = profileCount(user, "edge_follow", "following_count")
         val posts = profileCount(user, "edge_owner_to_timeline_media", "media_count")
+        val links = JSONArray()
+        val seenLinks = mutableSetOf<String>()
+        user.optString("external_url").trim().takeIf { it.isNotBlank() }?.let { url ->
+            seenLinks.add(url)
+            links.put(JSONObject().put("title", "").put("url", url))
+        }
+        user.optJSONArray("bio_links")?.let { arr ->
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val url = item.optString("url").trim()
+                if (url.isBlank() || !seenLinks.add(url)) continue
+                links.put(JSONObject().put("title", item.optString("title").trim()).put("url", url))
+            }
+        }
+        val accountType = when {
+            user.optBoolean("is_business_account") -> "business"
+            user.optBoolean("is_professional_account") -> "creator"
+            else -> user.optString("account_type").lowercase(Locale.US)
+                .takeIf { it in setOf("business", "creator", "personal") } ?: ""
+        }
+        val category = user.optString("category_name").ifBlank { user.optString("business_category_name") }
         return JSONObject()
             .put("ok", true)
             .put("username", user.optString("username"))
             .put("name", normalizeProfileText(user.optString("full_name")))
-            .put("bio", composeProfileBio(user))
-            .put("private", user.optBoolean("is_private"))
+            .put("bio", extractUserBio(user))
+            .put("private", user.opt("is_private") ?: JSONObject.NULL)
+            .put("verified", user.opt("is_verified") ?: JSONObject.NULL)
+            .put("account_type", accountType.ifBlank { JSONObject.NULL as Any })
+            .put("category", category.ifBlank { JSONObject.NULL as Any })
+            .put("bio_links", links)
             .put("followers", followers)
             .put("following", following)
             .put("post_count", posts)
             .put("avatar", if (avatar.isNotBlank() && hostOk(avatar)) signUrl(avatar) else JSONObject.NULL)
             .put("stories", JSONArray())
-            .put("posts", JSONArray())
+            .put("posts", user.optJSONArray("_page_posts") ?: JSONArray())
             .put("user_id", user.optString("id").ifBlank { user.optString("pk") })
             .put("cursor", "")
     }
@@ -639,7 +664,10 @@ class InstagramClient {
     private fun attachPosts(profile: JSONObject, user: JSONObject): JSONObject {
         return try {
             val pair = fetchUserPosts(user, null)
-            profile.put("posts", pair.first).put("cursor", pair.second)
+            // The profile page already carries its preloaded posts; a failed feed
+            // call must not wipe them.
+            if (pair.first.length() > 0) profile.put("posts", pair.first).put("cursor", pair.second)
+            profile
         } catch (_: Exception) {
             profile
         }
@@ -703,50 +731,165 @@ class InstagramClient {
     }
 
     private fun profileUserFromHtml(username: String): JSONObject {
-        val request = Request.Builder()
-            .url("https://www.instagram.com/$username/")
-            .header("User-Agent", UA)
-            .header("x-ig-app-id", APP_ID)
-            .header("x-asbd-id", "359341")
-            .header("Accept-Language", "ar,en-US;q=0.8,en;q=0.6")
-            .header("referer", "https://www.instagram.com/")
-            .build()
-        client.newCall(request).execute().use { response ->
-            if (response.code == 429) throw ApiException(429, "rate")
-            if (!response.isSuccessful) throw ApiException(404, "missing")
-            val raw = response.body?.string().orEmpty()
-            val html = decodeEntities(raw)
-            val pic = profileMetaContent(html, "og:image")
-            val title = profileMetaContent(html, "og:title")
-            val desc = profileMetaContent(html, "og:description")
-            val hd = Regex("\"profile_pic_url_hd\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
-                .find(raw)?.groupValues?.get(1)?.let { normalizeProfileText(it) }.orEmpty()
-            val userId = extractHtmlProfileUserId(raw)
-            val bio = extractHtmlProfileBio(raw, desc)
-            if (pic.isBlank() && hd.isBlank() && title.isBlank() && bio.isBlank() && userId.isBlank()) {
-                throw ApiException(404, "missing")
+        var raw = ""
+        var embedded: JSONObject? = null
+        var rateLimited = false
+        for (agent in listOf(DESKTOP_UA, UA)) {
+            val request = Request.Builder()
+                .url("https://www.instagram.com/$username/")
+                .header("User-Agent", agent)
+                .header("x-ig-app-id", APP_ID)
+                .header("x-asbd-id", "359341")
+                .header("Accept-Language", "ar,en-US;q=0.8,en;q=0.6")
+                .header("referer", "https://www.instagram.com/")
+                .build()
+            try {
+                client.newCall(request).execute().use { response ->
+                    if (response.code == 429) {
+                        rateLimited = true
+                        return@use
+                    }
+                    if (!response.isSuccessful) return@use
+                    val body = response.body?.string().orEmpty()
+                    if (body.isBlank()) return@use
+                    // The desktop page embeds the profile object; the mobile page
+                    // often carries the meta tags only, so keep looking for it.
+                    val found = extractPageProfile(body)
+                    if (found != null) {
+                        raw = body
+                        embedded = found
+                    } else if (raw.isBlank()) {
+                        raw = body
+                    }
+                }
+            } catch (_: IOException) {
+                // Try the next user agent.
             }
-            val name = normalizeProfileText(title)
-                .replace(Regex("""\s*[•·].*$"""), "")
-                .replace(Regex("""\s*\(@?[^)]*\)\s*"""), "")
-                .replace("Instagram photos and videos", "", ignoreCase = true).trim().ifBlank { username }
-            val normalizedDesc = normalizeProfileText(desc)
-            val stats = listOf(
-                listOf("Followers", "Follower", "متابع", "متابعون", "متابعين", "abonnés", "seguidores"),
-                listOf("Following", "يتابع", "يتابعون", "أتابع", "abonnements", "seguidos"),
-                listOf("Posts", "Post", "منشورات", "منشور", "publications"),
-            ).map { labels -> extractProfileStat(normalizedDesc, labels) }
-            return JSONObject()
-                .put("username", username)
-                .put("full_name", name)
-                .put("biography", bio)
-                .put("profile_pic_url_hd", hd.ifBlank { pic })
-                .put("follower_count", stats[0] ?: JSONObject.NULL)
-                .put("following_count", stats[1] ?: JSONObject.NULL)
-                .put("media_count", stats[2] ?: JSONObject.NULL)
-                .put("id", userId)
-                .put("pk", userId)
+            if (embedded != null) break
         }
+        if (raw.isBlank()) {
+            if (rateLimited) throw ApiException(429, "rate")
+            throw ApiException(404, "missing")
+        }
+        val html = decodeEntities(raw)
+        val pic = profileMetaContent(html, "og:image")
+        val title = profileMetaContent(html, "og:title")
+        val desc = profileMetaContent(html, "og:description")
+        val metaDesc = profileMetaContent(html, "description")
+        val hd = Regex("\"profile_pic_url_hd\"\\s*:\\s*\"((?:\\\\.|[^\"\\\\])*)\"")
+            .find(raw)?.groupValues?.get(1)?.let { normalizeProfileText(it) }.orEmpty()
+        val userId = embedded?.optString("pk").orEmpty().ifBlank { extractHtmlProfileUserId(raw) }
+        if (pic.isBlank() && hd.isBlank() && title.isBlank() && userId.isBlank() && embedded == null) {
+            throw ApiException(404, "missing")
+        }
+        val name = normalizeProfileText(title)
+            .replace(Regex("""\s*[•·].*$"""), "")
+            .replace(Regex("""\s*\(@?[^)]*\)\s*"""), "")
+            .replace("Instagram photos and videos", "", ignoreCase = true).trim().ifBlank { username }
+        val normalizedDesc = normalizeProfileText(desc)
+        val counts = profileCounts(normalizedDesc)
+        var bio = ""
+        val candidates = listOf(
+            embedded?.optString("biography").orEmpty(),
+            extractOgProfileBio(normalizeProfileText(metaDesc)),
+            extractHtmlProfileBio(raw, normalizedDesc),
+        )
+        for (candidate in candidates) {
+            val text = candidate.trim()
+            if (text.isNotEmpty() && !isGenericBio(text) && !isProfileStatsText(text)) {
+                bio = text
+                break
+            }
+        }
+        fun pick(key: String, fallback: Any?): Any {
+            val value = embedded?.opt(key)
+            if (value != null && value != JSONObject.NULL) return value
+            return fallback?.takeUnless { it == JSONObject.NULL } ?: JSONObject.NULL
+        }
+        val avatar = embedded?.optString("profile_pic_url").orEmpty().ifBlank { hd.ifBlank { pic } }
+        return JSONObject()
+            .put("username", embedded?.optString("username").orEmpty().ifBlank { username })
+            .put("full_name", embedded?.optString("full_name").orEmpty().ifBlank { name })
+            .put("biography", bio)
+            .put("profile_pic_url_hd", avatar)
+            .put("follower_count", pick("follower_count", counts.opt("followers")))
+            .put("following_count", pick("following_count", counts.opt("following")))
+            .put("media_count", pick("media_count", counts.opt("posts")))
+            .put("is_private", embedded?.opt("is_private") ?: JSONObject.NULL)
+            .put("is_verified", embedded?.opt("is_verified") ?: JSONObject.NULL)
+            .put("external_url", embedded?.opt("external_url") ?: JSONObject.NULL)
+            .put("category_name", embedded?.opt("category_name") ?: JSONObject.NULL)
+            .put("is_business_account", embedded?.opt("is_business_account") ?: JSONObject.NULL)
+            .put("is_professional_account", embedded?.opt("is_professional_account") ?: JSONObject.NULL)
+            .put("bio_links", embedded?.optJSONArray("bio_links") ?: JSONArray())
+            .put("_page_posts", extractPagePosts(raw))
+            .put("id", userId)
+            .put("pk", userId)
+    }
+
+    /** The profile object Instagram embeds in the logged-out profile page. */
+    private fun extractPageProfile(html: String): JSONObject? {
+        if (!html.contains("\"biography\"") && !html.contains("\"full_name\"")) return null
+        fun text(key: String): String = Regex("\"$key\":\"((?:\\\\.|[^\"\\\\])*)\"")
+            .find(html)?.groupValues?.get(1)?.let { unescapeJson(it) }.orEmpty()
+        fun number(key: String): Long? = Regex("\"$key\":(\\d+)").find(html)?.groupValues?.get(1)?.toLongOrNull()
+        fun flag(key: String): Boolean? = Regex("\"$key\":(true|false)").find(html)?.groupValues?.get(1)?.toBoolean()
+        val links = JSONArray()
+        Regex("\"bio_links\":\\[(.*?)\\]", RegexOption.DOT_MATCHES_ALL).find(html)?.let { block ->
+            Regex("\\{([^{}]*)\}").findAll(block.groupValues[1]).forEach { item ->
+                val body = item.groupValues[1]
+                val url = Regex("\"url\":\"((?:\\\\.|[^\"\\\\])*)\"").find(body)?.groupValues?.get(1)
+                    ?.let { unescapeJson(it) }.orEmpty()
+                if (url.startsWith("http")) {
+                    val title = Regex("\"title\":\"((?:\\\\.|[^\"\\\\])*)\"").find(body)?.groupValues?.get(1)
+                        ?.let { unescapeJson(it) }.orEmpty()
+                    links.put(JSONObject().put("title", title).put("url", url))
+                }
+            }
+        }
+        return JSONObject()
+            .put("username", text("username"))
+            .put("full_name", text("full_name"))
+            .put("biography", text("biography"))
+            .put("profile_pic_url", text("profile_pic_url"))
+            .put("is_private", flag("is_private") ?: JSONObject.NULL)
+            .put("is_verified", flag("is_verified") ?: JSONObject.NULL)
+            .put("follower_count", number("follower_count") ?: JSONObject.NULL)
+            .put("following_count", number("following_count") ?: JSONObject.NULL)
+            .put("media_count", number("media_count") ?: number("all_media_count") ?: JSONObject.NULL)
+            .put("external_url", text("external_url").takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            .put("category_name", text("category_name").takeIf { it.isNotBlank() } ?: JSONObject.NULL)
+            .put("is_business_account", flag("is_business_account") ?: JSONObject.NULL)
+            .put("is_professional_account", flag("is_professional_account") ?: JSONObject.NULL)
+            .put("bio_links", links)
+            .put("pk", text("pk").ifBlank { text("id") })
+    }
+
+    /** Grid items from the posts Instagram preloads on the profile page. */
+    private fun extractPagePosts(html: String): JSONArray {
+        val out = JSONArray()
+        val seen = mutableSetOf<String>()
+        for (chunk in html.split("\"__typename\":\"XIGPolaris").drop(1)) {
+            val code = Regex("\"code\":\"([A-Za-z0-9_-]{5,20})\"").find(chunk)?.groupValues?.get(1) ?: continue
+            if (Regex("^[a-z]{2}_[A-Z]{2}$").matches(code)) continue
+            if (!seen.add(code)) continue
+            val mediaType = Regex("\"media_type\":(\\d+)").find(chunk)?.groupValues?.get(1)?.toIntOrNull()
+            val product = Regex("\"product_type\":\"([a-z_]+)\"").find(chunk)?.groupValues?.get(1).orEmpty()
+            val kind = when {
+                product == "clips" || mediaType == 2 -> "reel"
+                mediaType == 8 -> "carousel"
+                else -> "photo"
+            }
+            val preview = Regex("\"display_uri\":\"((?:\\\\.|[^\"\\\\])*)\"").find(chunk)?.groupValues?.get(1)
+                ?.let { unescapeJson(it) }.orEmpty()
+            out.put(
+                JSONObject()
+                    .put("shortcode", code)
+                    .put("kind", kind)
+                    .put("preview", if (preview.isNotBlank() && hostOk(preview)) signUrl(preview) else JSONObject.NULL),
+            )
+        }
+        return out
     }
 
     private fun profileMetaContent(html: String, propertyName: String): String {
@@ -784,20 +927,23 @@ class InstagramClient {
     private fun extractOgProfileBio(raw: String): String {
         val text = normalizeProfileText(raw).trim()
         if (text.isBlank()) return ""
-        val quoted = Regex("""on Instagram:\s*["“](.*)["”]\s*$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(text)?.groupValues?.get(1)?.trim().orEmpty()
-        if (quoted.isNotBlank()) {
-            return if (isProfileStatsText(quoted)) "" else quoted
+        var body = text
+        // "13K Followers, 836 Following, 3 Posts - <the rest>"
+        val parts = text.split(Regex("\\s+[-–—]\\s+"), limit = 2)
+        if (parts.size == 2) {
+            val head = profileCounts(parts[0])
+            if (!head.isNull("followers") || !head.isNull("following") || !head.isNull("posts")) {
+                body = parts[1].trim()
+            }
         }
-        if (isProfileStatsText(text)) return ""
-        val tail = Regex("""Posts\s*[-–—]\s*(.+)$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .find(text)?.groupValues?.get(1)?.trim().orEmpty()
-        val candidate = tail.ifBlank { text }
-        if (candidate.contains("See Instagram photos and videos", ignoreCase = true) ||
-            candidate.contains("Create an account or log in", ignoreCase = true) ||
-            isProfileStatsText(candidate) ||
-            Regex(""".+\(@?[\w.]+\)\s*$""").matches(candidate)) return ""
-        return candidate
+        val quoted = Regex("""on Instagram:\s*["“](.*)["”]\s*$""", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .find(body)?.groupValues?.get(1)?.trim()?.trim('\u200e', '\u200f').orEmpty()
+        if (quoted.isNotBlank()) {
+            return if (isGenericBio(quoted) || isProfileStatsText(quoted)) "" else quoted
+        }
+        if (isGenericBio(body) || isProfileStatsText(body)) return ""
+        if (Regex(""".+\(@?[\w.]+\)\s*(?:on|على)\s+Instagram$""", RegexOption.IGNORE_CASE).matches(body)) return ""
+        return body
     }
 
     private fun mergeProfileUser(user: JSONObject, extra: JSONObject) {
@@ -827,42 +973,38 @@ class InstagramClient {
         return entityBio.takeUnless { isProfileStatsText(it) }.orEmpty()
     }
 
-    private fun composeProfileBio(user: JSONObject): String {
-        val bio = extractUserBio(user)
-        val links = mutableListOf<String>()
-        user.optString("external_url").trim().takeIf { it.isNotBlank() }?.let { links += it }
-        val nodes = user.optJSONArray("bio_links") ?: JSONArray()
-        for (i in 0 until nodes.length()) {
-            val url = nodes.optJSONObject(i)?.optString("url").orEmpty().trim()
-            if (url.isNotBlank() && url !in links) links += url
+    /** Counts from a profile description: number before the label or after it. */
+    private fun profileCounts(description: String): JSONObject {
+        val flat = ARABIC_MARKS_RE.replace(description, "")
+        val out = JSONObject()
+        for ((kind, labels) in COUNT_LABELS) {
+            var value: Long? = null
+            val before = Regex("(?<![0-9٠-٩])($COUNT_NUM)\\s*(?:من\\s+)?(?:$labels)", RegexOption.IGNORE_CASE)
+                .find(flat)
+            if (before != null) {
+                value = parseCompactNumber(before.groupValues[1])
+            } else {
+                val after = Regex("(?:$labels)\\s*[:：]?\\s*($COUNT_NUM)", RegexOption.IGNORE_CASE).find(flat)
+                if (after != null) value = parseCompactNumber(after.groupValues[1])
+            }
+            out.put(kind, value ?: JSONObject.NULL)
         }
-        val extras = links.filter { !bio.contains(it) }
-        return if (extras.isEmpty()) bio else if (bio.isBlank()) extras.joinToString("\n") else bio + "\n" + extras.joinToString("\n")
-    }
-
-    private fun extractProfileStat(description: String, labels: List<String>): Long? {
-        val alternatives = labels.joinToString("|") { Regex.escape(it) }
-        val match = Regex("""([0-9٠-٩][0-9٠-٩.,٬٫]*(?:\s*(?:[KMB]|ألف|مليون|مليار))?)\s*(?:$alternatives)""", RegexOption.IGNORE_CASE)
-            .find(description) ?: return null
-        return parseCompactNumber(match.groupValues[1])
+        return out
     }
 
     private fun isProfileStatsText(text: String): Boolean {
-        val statPattern = Regex(
-            """([0-9٠-٩][0-9٠-٩.,٬٫]*(?:\s*(?:[KMB]|ألف|مليون|مليار))?)\s*(followers?|following|posts?|متابع(?:ون|ين|ات)?|يتابع(?:ون)?|أتابع|منشور(?:ات)?|abonnés?|abonnements?|publications?|seguidores|seguidos)""",
-            RegexOption.IGNORE_CASE,
-        )
-        val matches = statPattern.findAll(text).toList()
-        val kinds = matches.mapNotNull { match ->
-            when (match.groupValues[2].lowercase(Locale.US)) {
-                "follower", "followers", "متابع", "متابعون", "متابعين", "متابعات", "abonnés", "abonné", "seguidores" -> "followers"
-                "following", "يتابع", "يتابعون", "أتابع", "abonnements", "seguidos" -> "following"
-                else -> "posts"
-            }
-        }.toSet()
-        if (kinds.size >= 2) return true
-        val residue = statPattern.replace(text, "").trim().trim(',', '،', '·', '|', '-', '–')
-        return matches.size == 1 && residue.isBlank()
+        val counts = profileCounts(text)
+        val found = COUNT_LABELS.count { !counts.isNull(it.first) }
+        if (found >= 2) return true
+        val residue = PROFILE_STAT_RE.replace(text, "").trim(' ', ',', '،', '·', '|', '-', '–')
+        return found == 1 && residue.isBlank()
+    }
+
+    private fun isGenericBio(text: String): Boolean {
+        val value = text.trim()
+        if (value.isEmpty()) return true
+        if (GENERIC_BIO_RE.containsMatchIn(value)) return true
+        return value.lowercase(Locale.US).contains("create an account or log in to instagram")
     }
 
     private fun parseCompactNumber(raw: String): Long? {
@@ -877,7 +1019,7 @@ class InstagramClient {
         val match = Regex("""^([\d.]+)([KMB]|ألف|مليون|مليار)?$""").find(clean) ?: return null
         val n = match.groupValues[1].toDoubleOrNull() ?: return null
         val mul = when (match.groupValues[2]) {
-            "K", "ألف" -> 1e3
+            "K", "ألف", "آلاف" -> 1e3
             "M", "مليون" -> 1e6
             "B", "مليار" -> 1e9
             else -> 1.0
@@ -993,6 +1135,31 @@ class InstagramClient {
         private const val IG_ANDROID_APP_ID = "567067343352427"
         private const val IG_MOBILE_UA =
             "Instagram 192.168.2.5.74 Android (31/12; 420dpi; 1080x2130; Xiaomi; M2101K6G; alioth; qcom; en_US; 376229147)"
+
+        // The desktop page embeds the profile object (biography, bio links, counts,
+        // verified, private, preloaded posts); the mobile page usually has meta tags only.
+        private const val DESKTOP_UA =
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+
+        // Count labels as Instagram writes them. Arabic uses "متابع" for followers and
+        // "متابعة" for following, with the number before or after the label.
+        private const val COUNT_NUM = "[0-9٠-٩][0-9٠-٩.,٬٫]*(?:\\s*(?:[KMB]|ألف|آلاف|مليون|مليار))?"
+        private val COUNT_LABELS = listOf(
+            "followers" to "(?:followers?|متابع(?:ون|ين|ات)?|المتابع(?:ون|ين|ات)?|abonnés?|seguidores)",
+            "following" to "(?:following|يتابع(?:ون)?|أتابع|متابعة|abonnements?|seguidos)",
+            "posts" to "(?:posts?|منشور(?:ات)?|المنشور(?:ات)?|publications?|publicaciones)",
+        )
+        private val PROFILE_STAT_RE = Regex(
+            "($COUNT_NUM)\\s*(?:من\\s+)?(?:${COUNT_LABELS.joinToString("|") { it.second }})",
+            RegexOption.IGNORE_CASE,
+        )
+        private val GENERIC_BIO_RE = Regex(
+            "^(?:See Instagram photos and videos|Create an account or log in" +
+                "|يمكنك مشاهدة الصور ومقاطع الفيديو|شاهد الصور ومقاطع الفيديو" +
+                "|Regardez des photos et vidéos|Voir les photos et vidéos|Mira fotos y videos)",
+            RegexOption.IGNORE_CASE,
+        )
+        private val ARABIC_MARKS_RE = Regex("[\\u064b-\\u0652\\u0670\\u200e\\u200f\\u202a-\\u202e]")
         private const val TOKEN_TTL = 45 * 60L
 
         // Ten username lookups per minute, one every six seconds.

@@ -165,6 +165,73 @@ def test_sparse_profile_data_uses_html_to_fill_missing_bio_and_counts(monkeypatc
     assert (packed["followers"], packed["following"], packed["post_count"]) == (12_500, 318, 1_204)
 
 
+PROFILE_PAGE_HTML = """
+<meta property="og:image" content="https://scontent.cdninstagram.com/v/x.jpg?stp=dst-jpg_s150x150_tt6&amp;_nc_cat=103" />
+<meta property="og:title" content="Youssef Mansouri &#x1fabd; (&#064;rg.fj) &#x2022; Instagram photos and videos" />
+<meta property="og:description" content="13K Followers, 836 Following, 3 Posts - See Instagram photos and videos from Youssef Mansouri &#x1fabd; (&#064;rg.fj)" />
+<meta content="13K Followers, 836 Following, 3 Posts - Youssef Mansouri &#x1fabd; (&#064;rg.fj) on Instagram: &quot;&#x200e;&#x64a;&#x627;&#x631;&#x628; &#x62a;&#x648;&#x644;&#x646;&#x64a; &#x628;&#x644;&#x637;&#x641;&#x643; &#x1f331;.&#x200e;&quot;" name="description" />
+<script>{"xig_user_by_username":{"pk":"223487018","username":"rg.fj","profile_pic_url":"https://scontent.cdninstagram.com/v/y.jpg?stp=dst-jpg_s150x150_tt6&_nc_cat=103","is_private":false,"biography":"\u064a\u0627\u0631\u0628 \u062a\u0648\u0644\u0646\u064a \u0628\u0644\u0637\u0641\u0643 \ud83c\udf31.\nPsychologie & Programmer.","full_name":"Youssef Mansouri \ud83e\udebd","is_verified":false,"bio_links":[{"link_id":"775762398930913","link_type":"external","title":"\u0635\u0627\u0631\u062d\u0646\u064a \ud83c\udf31.","url":"https:\/\/24217449247540.sarhne.com"}],"follower_count":12671,"following_count":784,"all_media_count":null,"id":"17841401890543491"}}</script>
+<script>{"__typename":"XIGPolarisImageMedia","pk":"3713025789877856400","code":"DOHUUiPiKiQ","display_uri":"https:\/\/scontent.cdninstagram.com\/v\/p1.jpg","media_type":1,"product_type":"feed"}</script>
+<script>{"__typename":"XIGPolarisVideoMedia","pk":"2","code":"DW_tRoCCLAW","display_uri":"https:\/\/scontent.cdninstagram.com\/v\/p3.jpg","media_type":2,"product_type":"clips"}</script>
+"""
+
+
+def test_arabic_profile_description_keeps_counts_out_of_the_bio():
+    """The exact description Instagram served for rg.fj: counts first, bio never."""
+    desc = (
+        "13K \u0645\u0646 \u0627\u0644\u0645\u062a\u0627\u0628\u0639\u064a\u0646\u060c "
+        "\u0645\u062a\u0627\u0628\u0639\u0629 836\u060c 3 \u0645\u0646 \u0627\u0644\u0645\u0646\u0634\u0648\u0631\u0627\u062a"
+        " - \u064a\u0645\u0643\u0646\u0643 \u0645\u0634\u0627\u0647\u062f\u0629 \u0627\u0644\u0635\u0648\u0631 "
+        "\u0648\u0645\u0642\u0627\u0637\u0639 \u0627\u0644\u0641\u064a\u062f\u064a\u0648 \u0645\u0646 "
+        "Youssef Mansouri (rg.fj@) \u0639\u0644\u0649 Instagram"
+    )
+    assert server.extract_og_bio(desc) == ""
+    assert server.parse_og_stat(desc, "Followers") == 13_000
+    assert server.parse_og_stat(desc, "Following") == 836
+    assert server.parse_og_stat(desc, "Posts") == 3
+    assert server.parse_og_stat("12.5 \u0623\u0644\u0641 \u0645\u062a\u0627\u0628\u0639", "Followers") == 12_500
+    assert server.parse_og_stat("1.2M followers", "Followers") == 1_200_000
+    assert server.parse_og_stat("836 following", "Following") == 836
+
+
+def test_profile_page_object_carries_identity_bio_links_and_posts():
+    embedded = server.extract_page_profile(PROFILE_PAGE_HTML)
+    assert embedded["pk"] == "223487018"
+    assert embedded["username"] == "rg.fj"
+    assert embedded["biography"].startswith("\u064a\u0627\u0631\u0628")
+    assert embedded["is_verified"] is False and embedded["is_private"] is False
+    assert (embedded["follower_count"], embedded["following_count"]) == (12_671, 784)
+    assert embedded["bio_links"] == [
+        {"title": "\u0635\u0627\u0631\u062d\u0646\u064a \U0001F331.", "url": "https://24217449247540.sarhne.com"}
+    ]
+    # Emoji arrive as surrogate pairs in the page JSON and must survive as one character.
+    assert "\U0001FABD" in embedded["full_name"]
+    posts = server.extract_page_posts(PROFILE_PAGE_HTML)
+    assert [item["shortcode"] for item in posts] == ["DOHUUiPiKiQ", "DW_tRoCCLAW"]
+    assert [item["kind"] for item in posts] == ["photo", "reel"]
+    packed = server.pack_profile({
+        **{key: embedded[key] for key in ("username", "full_name", "biography", "is_private", "is_verified", "bio_links")},
+        "profile_pic_url_hd": embedded["profile_pic_url"],
+        "follower_count": embedded["follower_count"],
+        "following_count": embedded["following_count"],
+        # The page omits the post count; the og description has it.
+        "media_count": server.parse_og_stat(
+            "13K Followers, 836 Following, 3 Posts - See Instagram photos and videos from Youssef Mansouri (@rg.fj)",
+            "Posts",
+        ),
+        "id": embedded["pk"],
+        "pk": embedded["pk"],
+        "_page_posts": posts,
+    })
+    assert packed["post_count"] == 3
+    assert packed["bio"].startswith("\u064a\u0627\u0631\u0628")
+    assert "https://24217449247540.sarhne.com" not in packed["bio"]
+    assert packed["bio_links"][0]["url"] == "https://24217449247540.sarhne.com"
+    assert packed["verified"] is False and packed["private"] is False
+    assert packed["user_id"] == "223487018"
+    assert len(packed["posts"]) == 2
+
+
 def test_no_old_resolve_references_remain():
     # Split literals so this guard itself does not reintroduce the forbidden strings.
     forbidden = (

@@ -272,13 +272,13 @@ def test_protected_files_untouched():
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_87():
+def test_version_bumped_to_88():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 87" in gradle
-    assert 'versionName = "1.87"' in gradle
+    assert "versionCode = 88" in gradle
+    assert 'versionName = "1.88"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.87"
-    assert manifest["versionCode"] == 87
+    assert manifest["version"] == "1.88"
+    assert manifest["versionCode"] == 88
 
 
 def test_signing_credentials_are_not_in_the_repository():
@@ -434,11 +434,11 @@ def test_profile_lookup_recovers_bio_posts_and_unicode_text():
     assert "resolved.optString(\"id\").isBlank()" in profile
     html = ic.split("private fun profileUserFromHtml(")[1].split("private fun mergeProfileUser(")[0]
     assert "profileMetaContent(html, \"og:description\")" in html
-    assert "extractHtmlProfileBio(raw, desc)" in html
+    assert "extractHtmlProfileBio(raw, normalizedDesc)" in html
     assert "extractHtmlProfileUserId(raw)" in html
     assert "profilePage_(\\\\d+)" in html
     assert "raw_text" in html
-    bio = ic.split("private fun extractUserBio(")[1].split("private fun composeProfileBio(")[0]
+    bio = ic.split("private fun extractUserBio(")[1].split("private fun profileCounts(")[0]
     assert "biography_with_entities" in bio
     posts = ic.split("private fun fetchUserPosts(")[1].split("private fun packGridItem(")[0]
     assert 'api/v1/feed/user/$userId/?$q' in posts
@@ -446,14 +446,16 @@ def test_profile_lookup_recovers_bio_posts_and_unicode_text():
     normalization = ic.split("private fun normalizeProfileText(")[1].split("private fun hostOk(")[0]
     assert '"windows-1252"' in normalization
     assert "newDecoder()" in normalization and "decodeEntities" in normalization
-    stats = ic.split("private fun isProfileStatsText(")[1].split("private fun parseCompactNumber(")[0]
-    assert "followers?" in stats and "متابع" in stats and "following" in stats
-    assert "extractProfileStat(normalizedDesc, labels)" in html
+    stats = ic.split("private fun profileCounts(")[1].split("private fun parseCompactNumber(")[0]
+    assert "COUNT_LABELS" in stats and "followers?" in ic and "متابع" in ic and "following" in ic
+    assert "profileCounts(normalizedDesc)" in html
     assert "isProfileStatsText(biography)" in bio
-    assert "missingStats" in profile and "extractProfileStat(normalizedDesc, labels)" in html
+    assert "missingStats" in profile and "profileCounts(normalizedDesc)" in html
     quoted = ic.split("private fun extractOgProfileBio(")[1].split("private fun mergeProfileUser(")[0]
     assert "isProfileStatsText(quoted)" in quoted
-    assert quoted.index("if (quoted.isNotBlank())") < quoted.index("if (isProfileStatsText(text))")
+    assert "isGenericBio(quoted)" in quoted
+    # The stats sentence is stripped before the quoted bio is read.
+    assert quoted.index("profileCounts(parts[0])") < quoted.index("if (quoted.isNotBlank())")
     merge = ic.split("private fun mergeProfileUser(")[1].split("private fun extractUserBio(")[0]
     for count in ("follower_count", "following_count", "media_count"):
         assert count in merge
