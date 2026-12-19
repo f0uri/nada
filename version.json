@@ -1,6 +1,6 @@
 {
-  "version": "1.86",
-  "versionCode": 86,
+  "version": "1.87",
+  "versionCode": 87,
   "apkUrl": "https://github.com/f0uri/nada/releases/latest/download/nada-debug.apk",
-  "changelog": "IG SAVE 1.86: rotates the release signing key and keeps the signing credentials out of the repository. Builds from before 1.86 use the old key, so uninstall the old app once and install this APK fresh."
+  "changelog": "IG Save 1.87: البحث على حساب باليوزر ولا كيمشي حتى 10 طلبات فالدقيقة، واحد كل 6 ثواني، بلا ما يتبلوكا بسرعة. وإلا ردّ إنستغرام 429 كنرجعو نحاولو مرة وحدة قبل رسالة الإبطاء."
 }

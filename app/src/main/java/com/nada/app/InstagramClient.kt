@@ -18,6 +18,7 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
 import javax.crypto.spec.SecretKeySpec
@@ -65,6 +66,12 @@ class InstagramClient {
         .build()
     private val listnr = ListnrService()
     private val quickSave = QuickSaveFallback()
+
+    // Profile lookups are paced here, never in parallel: one at a time, about
+    // six seconds apart (ten per minute). This is the app's own queue so that
+    // searching one username after another does not burst Instagram.
+    private val profileGate = Semaphore(1, true)
+    @Volatile private var lastProfileStartMs: Long = 0L
 
     @Volatile private var csrf: String = ""
 
@@ -461,8 +468,40 @@ class InstagramClient {
     }
 
     // Separate profile feature: metadata only, never a media-resolution source.
+    //
+    // Repeated username searches are queued and paced at PROFILE_MIN_GAP_MS so
+    // the app itself never fires a burst. If Instagram still answers 429, the
+    // lookup is retried once after PROFILE_RETRY_BACKOFF_MS; a second 429 keeps
+    // the existing "rate" (slow down) message. The reel/download path does not
+    // go through this gate.
     fun profile(raw: String): JSONObject {
         val username = parseUsername(raw)
+        return pacedProfileLookup {
+            try {
+                profileOnce(username)
+            } catch (ex: ApiException) {
+                if (ex.status != 429) throw ex
+                Thread.sleep(PROFILE_RETRY_BACKOFF_MS)
+                profileOnce(username)
+            }
+        }
+    }
+
+    private fun <T> pacedProfileLookup(block: () -> T): T {
+        profileGate.acquire()
+        try {
+            if (lastProfileStartMs > 0L) {
+                val waitMs = PROFILE_MIN_GAP_MS - (System.currentTimeMillis() - lastProfileStartMs)
+                if (waitMs > 0) Thread.sleep(waitMs)
+            }
+            lastProfileStartMs = System.currentTimeMillis()
+            return block()
+        } finally {
+            profileGate.release()
+        }
+    }
+
+    private fun profileOnce(username: String): JSONObject {
         val sources = listOf(
             "https://www.instagram.com/api/v1/users/web_profile_info/?username=$username",
             "https://i.instagram.com/api/v1/users/web_profile_info/?username=$username",
@@ -955,6 +994,10 @@ class InstagramClient {
         private const val IG_MOBILE_UA =
             "Instagram 192.168.2.5.74 Android (31/12; 420dpi; 1080x2130; Xiaomi; M2101K6G; alioth; qcom; en_US; 376229147)"
         private const val TOKEN_TTL = 45 * 60L
+
+        // Ten username lookups per minute, one every six seconds.
+        private const val PROFILE_MIN_GAP_MS = 6_000L
+        private const val PROFILE_RETRY_BACKOFF_MS = 5_000L
         private val SHORT_RE = Regex("^[A-Za-z0-9_-]{5,32}$")
         private val USER_RE = Regex("^[A-Za-z0-9._]{1,30}$")
         private val USER_PAGE_RE = Regex(
