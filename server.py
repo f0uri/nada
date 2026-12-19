@@ -22,14 +22,23 @@ from pydantic import BaseModel, Field
 
 ROOT = Path(__file__).resolve().parent
 STATIC = ROOT / "static"
-_FALLBACK_SECRET = bytes((
-    0x6e, 0x34, 0x64, 0x34, 0x37, 0x66, 0x33, 0x63,
-    0x39, 0x65, 0x32, 0x61, 0x31, 0x62, 0x38, 0x34,
-    0x64, 0x65, 0x77, 0x2d, 0x6b, 0x33, 0x79, 0x32,
-    0x30, 0x32, 0x36, 0x78,
-))
-SECRET = (os.environ.get("NADA_MEDIA_SECRET") or "").encode() or _FALLBACK_SECRET
 NADA_API_KEY = (os.environ.get("NADA_API_KEY") or "").strip()
+
+
+def media_secret() -> bytes:
+    """The HMAC key for media tokens.
+
+    There is deliberately no default: a key committed to the repository is a
+    public key. Without NADA_MEDIA_SECRET the server refuses to sign or verify
+    anything rather than fall back to a value anyone can read.
+    """
+    value = (os.environ.get("NADA_MEDIA_SECRET") or "").strip()
+    if not value:
+        raise RuntimeError(
+            "NADA_MEDIA_SECRET is not set. Refusing to sign or verify media URLs "
+            "without it: set the environment variable before starting the server."
+        )
+    return value.encode()
 TOKEN_TTL = 45 * 60
 APP_ID = "936619743392459"
 LISTNR_ENDPOINT = "https://bff.listnr.tech/backend/user/getInfoYT"
@@ -967,7 +976,7 @@ def is_ig_fetch_url(url: str) -> bool:
 def sign_url(url: str) -> str:
     exp = int(time.time()) + TOKEN_TTL
     msg = f"{exp}.{url}".encode()
-    sig = hmac.new(SECRET, msg, hashlib.sha256).hexdigest()
+    sig = hmac.new(media_secret(), msg, hashlib.sha256).hexdigest()
     blob = json.dumps({"e": exp, "u": url, "s": sig}, separators=(",", ":")).encode()
     return quote(blob.hex(), safe="")
 
@@ -983,7 +992,7 @@ def unsign_url(token: str) -> str:
     if exp < time.time():
         raise HTTPException(410, "expired")
     msg = f"{exp}.{url}".encode()
-    expect = hmac.new(SECRET, msg, hashlib.sha256).hexdigest()
+    expect = hmac.new(media_secret(), msg, hashlib.sha256).hexdigest()
     got = str(sig)
     if len(got) != len(expect) or not hmac.compare_digest(got, expect):
         raise HTTPException(400, "token")
@@ -1276,6 +1285,12 @@ async def media(
 @app.exception_handler(HTTPException)
 async def http_errors(request: Request, exc: HTTPException):
     return JSONResponse({"ok": False, "error": exc.detail}, status_code=exc.status_code)
+
+
+@app.on_event("startup")
+def require_media_secret() -> None:
+    """Fail closed at boot when the media signing key is missing."""
+    media_secret()
 
 
 @app.on_event("shutdown")

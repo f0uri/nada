@@ -1,11 +1,15 @@
 """Offline contract tests for the listnr-only resolver (no live Instagram calls)."""
 import json
+import os
 import re
 from pathlib import Path
 
 import httpx
 import pytest
 from fastapi.testclient import TestClient
+
+# The server refuses to sign media URLs without this variable, by design.
+os.environ.setdefault("NADA_MEDIA_SECRET", "unit-test-only-not-a-real-key")
 
 import server
 
@@ -264,3 +268,20 @@ def test_version_manifest_matches_app_and_stable_asset():
     assert f"versionCode = {code}" in gradle
     assert manifest["apkUrl"] == "https://github.com/f0uri/nada/releases/latest/download/nada-debug.apk"
     assert manifest["changelog"]
+
+
+def test_media_secret_has_no_fallback_and_fails_closed(monkeypatch):
+    """A signing key in the repository is a public key; there is no default."""
+    source = Path(server.__file__).read_text(encoding="utf-8")
+    assert "_FALLBACK_SECRET" not in source
+    assert "0x6e, 0x34, 0x64" not in source
+    assert source.count("NADA_MEDIA_SECRET") >= 2
+    monkeypatch.delenv("NADA_MEDIA_SECRET", raising=False)
+    with pytest.raises(RuntimeError) as excinfo:
+        server.media_secret()
+    assert "NADA_MEDIA_SECRET" in str(excinfo.value)
+    with pytest.raises(RuntimeError):
+        server.sign_url("https://scontent.cdninstagram.com/v/example.jpg")
+    monkeypatch.setenv("NADA_MEDIA_SECRET", "unit-test-only-not-a-real-key")
+    token = server.sign_url("https://scontent.cdninstagram.com/v/example.jpg")
+    assert server.unsign_url(token) == "https://scontent.cdninstagram.com/v/example.jpg"
