@@ -530,7 +530,7 @@ class InstagramClient {
             runCatching { profileUserFromHtml(username) }.getOrNull()?.let { mergeProfileUser(resolved, it) }
         }
         resolved.put("full_name", normalizeProfileText(resolved.optString("full_name")))
-        resolved.put("biography", composeProfileBio(resolved))
+        resolved.put("biography", extractUserBio(resolved))
         return attachPosts(packProfile(resolved), resolved)
     }
 
@@ -836,7 +836,7 @@ class InstagramClient {
         fun flag(key: String): Boolean? = Regex("\"$key\":(true|false)").find(html)?.groupValues?.get(1)?.toBoolean()
         val links = JSONArray()
         Regex("\"bio_links\":\\[(.*?)\\]", RegexOption.DOT_MATCHES_ALL).find(html)?.let { block ->
-            Regex("\\{([^{}]*)\}").findAll(block.groupValues[1]).forEach { item ->
+            Regex("\\{([^{}]*)\\}").findAll(block.groupValues[1]).forEach { item ->
                 val body = item.groupValues[1]
                 val url = Regex("\"url\":\"((?:\\\\.|[^\"\\\\])*)\"").find(body)?.groupValues?.get(1)
                     ?.let { unescapeJson(it) }.orEmpty()
