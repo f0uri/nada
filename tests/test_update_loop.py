@@ -272,13 +272,13 @@ def test_protected_files_untouched():
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_88():
+def test_version_bumped_to_89():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 88" in gradle
-    assert 'versionName = "1.88"' in gradle
+    assert "versionCode = 89" in gradle
+    assert 'versionName = "1.89"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.88"
-    assert manifest["versionCode"] == 88
+    assert manifest["version"] == "1.89"
+    assert manifest["versionCode"] == 89
 
 
 def test_signing_credentials_are_not_in_the_repository():
@@ -829,3 +829,22 @@ def test_update_policy_behaviour(policy_run):
     assert "ALL PASS" in policy_run
     count = int(re.search(r"ASSERTIONS=(\d+)", policy_run).group(1))
     assert count >= 30
+
+
+def test_emoji_font_is_bundled_and_stays_a_last_resort():
+    """Android's system emoji font predates Emoji 14, so the app ships one."""
+    css = read(APP / "assets" / "styles.css")
+    files = sorted((APP / "assets" / "fonts").glob("NotoColorEmoji-*.woff2"))
+    assert len(files) == 11
+    for item in files:
+        assert item.read_bytes()[:4] == b"wOF2", item.name
+        mirror = ROOT / "static" / "fonts" / item.name
+        assert mirror.read_bytes() == item.read_bytes(), item.name
+    assert css.count('font-family: "Nada Emoji";') == 11
+    assert css.count("unicode-range:") == 11
+    assert css.count("font-display: swap;") == 17  # 6 design faces + 11 emoji subsets
+    # The design fonts stay first; emoji only ever follows them.
+    assert '"Nada AR", "Nada EN", "SF Pro Text", "Segoe UI", "Nada Emoji", sans-serif' in css
+    assert '"Nada Emoji", "Nada AR"' not in css
+    assert css.count('font-family: "Nada AR";') == 3
+    assert css.count('font-family: "Nada EN";') == 3
