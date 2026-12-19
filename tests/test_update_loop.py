@@ -272,13 +272,13 @@ def test_protected_files_untouched():
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_93():
+def test_version_bumped_to_94():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 93" in gradle
-    assert 'versionName = "1.93"' in gradle
+    assert "versionCode = 94" in gradle
+    assert 'versionName = "1.94"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.93"
-    assert manifest["versionCode"] == 93
+    assert manifest["version"] == "1.94"
+    assert manifest["versionCode"] == 94
 
 
 def test_signing_credentials_are_not_in_the_repository():
