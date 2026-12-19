@@ -18,6 +18,10 @@ import java.nio.charset.CodingErrorAction
 import java.nio.charset.StandardCharsets
 import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorCompletionService
+import java.util.concurrent.Executors
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import javax.crypto.Mac
@@ -112,25 +116,49 @@ class InstagramClient {
     }
 
     /**
-     * Listnr first; quicksave only when listnr cannot find the video.
-     * A fallback failure never hides the listnr cause: the listnr exception
-     * is rethrown and both attempts are recorded in the diagnostic.
+     * Both resolvers start together and the first usable answer wins; the
+     * other is cancelled. One slow source no longer holds the whole request:
+     * the race is bounded by RACE_BUDGET_MS. When both fail the listnr cause
+     * is rethrown, as before.
      */
     private fun fetchMediaItem(shortcode: String, diag: DownloadDiagnostics?): ListnrService.Video {
         val postUrl = "https://www.instagram.com/reel/$shortcode/"
+        val budgetMs = 9_000L
+        val started = System.currentTimeMillis()
+        val pool = Executors.newFixedThreadPool(2)
+        val completion = ExecutorCompletionService<ListnrService.Video>(pool)
+        val listnrFuture = completion.submit(Callable { listnr.resolve(postUrl, diag) })
+        val quickFuture = completion.submit(Callable { quickSave.resolve(postUrl, diag) })
+        var listnrError: ApiException? = null
+        var quickError: ApiException? = null
         try {
-            return listnr.resolve(postUrl, diag)
-        } catch (listnrEx: ApiException) {
-            diag?.note("listnr failed (${listnrEx.code}), trying quicksave")
-            try {
-                val video = quickSave.resolve(postUrl, diag)
-                diag?.viaQuickSave = true
-                return video
-            } catch (_: ApiException) {
-                diag?.note("quicksave failed too, keeping listnr cause")
-                throw listnrEx
+            while (true) {
+                val left = budgetMs - (System.currentTimeMillis() - started)
+                if (left <= 0L) break
+                val done = completion.poll(left, TimeUnit.MILLISECONDS) ?: break
+                try {
+                    val video = done.get()
+                    val ms = System.currentTimeMillis() - started
+                    if (done === quickFuture) {
+                        diag?.viaQuickSave = true
+                        diag?.note("quicksave won the race in ${ms} ms")
+                    } else {
+                        diag?.note("listnr won the race in ${ms} ms")
+                    }
+                    return video
+                } catch (e: ExecutionException) {
+                    val api = e.cause as? ApiException ?: ApiException(502, "upstream")
+                    if (done === quickFuture) quickError = api else listnrError = api
+                    diag?.note("resolver failed (${api.code}), waiting for the other")
+                }
             }
+        } finally {
+            listnrFuture.cancel(true)
+            quickFuture.cancel(true)
+            pool.shutdownNow()
         }
+        diag?.note("both resolvers failed or ran out of budget")
+        throw listnrError ?: quickError ?: ApiException(504, "timeout")
     }
 
     fun prepareSave(rawUrl: String, diag: DownloadDiagnostics? = null): SaveBatch {
@@ -606,6 +634,12 @@ class InstagramClient {
         return text
     }
 
+    /** Android's org.json returns the text "null" for a JSON null; never let that reach the UI. */
+    private fun JSONObject.optText(key: String): String {
+        val value = optString(key).trim()
+        return if (value.equals("null", ignoreCase = true) || value.equals("undefined", ignoreCase = true)) "" else value
+    }
+
     private fun profileCount(user: JSONObject, edgeKey: String, field: String): Any {
         val edgeCount = user.optJSONObject(edgeKey)?.opt("count")
         if (edgeCount != null && edgeCount != JSONObject.NULL) return edgeCount
@@ -614,7 +648,7 @@ class InstagramClient {
     }
 
     private fun packProfile(user: JSONObject): JSONObject {
-        var avatar = user.optString("profile_pic_url_hd").ifBlank { user.optString("profile_pic_url") }
+        var avatar = user.optText("profile_pic_url_hd").ifBlank { user.optText("profile_pic_url") }
         if (avatar.isBlank()) avatar = user.optJSONObject("hd_profile_pic_url_info")?.optString("url").orEmpty()
         avatar = avatar.replace("\\u0026", "&")
         val followers = profileCount(user, "edge_followed_by", "follower_count")
@@ -622,29 +656,29 @@ class InstagramClient {
         val posts = profileCount(user, "edge_owner_to_timeline_media", "media_count")
         val links = JSONArray()
         val seenLinks = mutableSetOf<String>()
-        user.optString("external_url").trim().takeIf { it.isNotBlank() }?.let { url ->
+        user.optText("external_url").takeIf { it.isNotBlank() }?.let { url ->
             seenLinks.add(url)
             links.put(JSONObject().put("title", "").put("url", url))
         }
         user.optJSONArray("bio_links")?.let { arr ->
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
-                val url = item.optString("url").trim()
+                val url = item.optText("url")
                 if (url.isBlank() || !seenLinks.add(url)) continue
-                links.put(JSONObject().put("title", item.optString("title").trim()).put("url", url))
+                links.put(JSONObject().put("title", item.optText("title")).put("url", url))
             }
         }
         val accountType = when {
             user.optBoolean("is_business_account") -> "business"
             user.optBoolean("is_professional_account") -> "creator"
-            else -> user.optString("account_type").lowercase(Locale.US)
+            else -> user.optText("account_type").lowercase(Locale.US)
                 .takeIf { it in setOf("business", "creator", "personal") } ?: ""
         }
-        val category = user.optString("category_name").ifBlank { user.optString("business_category_name") }
+        val category = user.optText("category_name").ifBlank { user.optText("business_category_name") }
         return JSONObject()
             .put("ok", true)
-            .put("username", user.optString("username"))
-            .put("name", normalizeProfileText(user.optString("full_name")))
+            .put("username", user.optText("username"))
+            .put("name", normalizeProfileText(user.optText("full_name")))
             .put("bio", extractUserBio(user))
             .put("private", user.opt("is_private") ?: JSONObject.NULL)
             .put("verified", user.opt("is_verified") ?: JSONObject.NULL)
@@ -804,7 +838,6 @@ class InstagramClient {
         var bio = ""
         val candidates = listOf(
             embedded?.optString("biography").orEmpty(),
-            extractOgProfileBio(normalizeProfileText(metaDesc)),
             extractHtmlProfileBio(raw, normalizedDesc),
         )
         for (candidate in candidates) {
@@ -934,7 +967,8 @@ class InstagramClient {
                 .find(raw)?.groupValues?.get(1)?.let { normalizeProfileText(it) }.orEmpty()
             if (value.isNotBlank() && !isProfileStatsText(value)) return value
         }
-        return extractOgProfileBio(description)
+        // No meta/description fallback: Instagram's share sentence is never a bio.
+        return ""
     }
 
     private fun extractOgProfileBio(raw: String): String {

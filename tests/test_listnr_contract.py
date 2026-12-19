@@ -25,6 +25,14 @@ def client(monkeypatch):
 
     def handler(request: httpx.Request) -> httpx.Response:
         calls.append(request)
+        if str(request.url) == server.QUICKSAVE_ENDPOINT:
+            assert json.loads(request.content) == {
+                "url": "https://www.instagram.com/reel/DeuaqiVAi_6/",
+            }
+            return httpx.Response(200, json={"formats": [
+                {"type": "video", "url": VIDEO, "height": 1280},
+                {"type": "image", "url": THUMB},
+            ], "thumbnail": THUMB})
         assert str(request.url) == server.LISTNR_ENDPOINT
         assert request.headers["accept"] == "application/json"
         assert request.headers["content-type"] == "application/json"
@@ -57,8 +65,9 @@ def test_resolve_maps_one_original_video_and_preserves_query(client):
     assert media["downloadUrl"] == VIDEO
     assert media["ext"] == "mp4"
     assert server.unsign_url(media["file"]) == VIDEO
+    assert body["resolver"] in ("listnr", "quicksave")
     assert server.unsign_url(media["preview"]) == THUMB
-    assert len(calls) == 1
+    assert {str(r.url) for r in calls} == {server.LISTNR_ENDPOINT, server.QUICKSAVE_ENDPOINT}
 
 
 @pytest.mark.parametrize("payload", [{}, {"url": ""}, {"url": None}, {"url": []}, {"data": {"thumb": THUMB}}])
@@ -322,3 +331,42 @@ def test_media_secret_has_no_fallback_and_fails_closed(monkeypatch):
     monkeypatch.setenv("NADA_MEDIA_SECRET", "unit-test-only-not-a-real-key")
     token = server.sign_url("https://scontent.cdninstagram.com/v/example.jpg")
     assert server.unsign_url(token) == "https://scontent.cdninstagram.com/v/example.jpg"
+
+
+def test_the_faster_resolver_wins_and_the_other_is_cancelled(monkeypatch):
+    """1.91: both resolvers start together; the first usable answer wins."""
+    import time
+
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == server.LISTNR_ENDPOINT:
+            await asyncio.sleep(6)
+            return httpx.Response(200, json={"url": VIDEO, "data": {"thumb": THUMB}})
+        await asyncio.sleep(0.05)
+        return httpx.Response(200, json={"formats": [
+            {"type": "video", "url": VIDEO, "height": 720},
+        ]})
+
+    monkeypatch.setattr(server.ig, "client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with TestClient(server.app) as c:
+        started = time.monotonic()
+        r = c.post("/api/resolve", json={"url": "https://www.instagram.com/reel/DeuaqiVAi_6/"})
+        elapsed = time.monotonic() - started
+    assert r.status_code == 200
+    body = r.json()
+    assert body["resolver"] == "quicksave"
+    assert body["elapsed_ms"] < 1500
+    assert elapsed < 2.0, elapsed
+
+
+def test_both_resolvers_failing_keeps_the_listnr_cause(monkeypatch):
+    async def handler(request: httpx.Request) -> httpx.Response:
+        if str(request.url) == server.LISTNR_ENDPOINT:
+            return httpx.Response(400, json={"success": False, "message": "No video found in response"})
+        await asyncio.sleep(0.05)
+        return httpx.Response(500, json={"error": "boom"})
+
+    monkeypatch.setattr(server.ig, "client", httpx.AsyncClient(transport=httpx.MockTransport(handler)))
+    with TestClient(server.app) as c:
+        r = c.post("/api/resolve", json={"url": "https://www.instagram.com/reel/DeuaqiVAi_6/"})
+    assert r.status_code == 502
+    assert r.json()["error"] == "upstream"

@@ -272,13 +272,13 @@ def test_protected_files_untouched():
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_90():
+def test_version_bumped_to_91():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 90" in gradle
-    assert 'versionName = "1.90"' in gradle
+    assert "versionCode = 91" in gradle
+    assert 'versionName = "1.91"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.90"
-    assert manifest["versionCode"] == 90
+    assert manifest["version"] == "1.91"
+    assert manifest["versionCode"] == 91
 
 
 def test_signing_credentials_are_not_in_the_repository():
@@ -325,7 +325,10 @@ def test_quicksave_fallback_when_listnr_cannot_find_the_reel():
     assert "listnr.resolve(" in fetch
     assert "quickSave.resolve(" in fetch
     assert "viaQuickSave = true" in fetch
-    assert "throw listnrEx" in fetch
+    # 1.91: both resolvers are raced, not chained; the loser is cancelled.
+    assert "ExecutorCompletionService" in fetch
+    assert "cancel(true)" in fetch
+    assert "throw listnrError ?: quickError" in fetch
     diag = read(JAVA / "DownloadDiagnostics.kt")
     assert "var viaQuickSave" in diag
     assert '" via="' in diag

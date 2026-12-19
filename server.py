@@ -42,6 +42,17 @@ def media_secret() -> bytes:
 TOKEN_TTL = 45 * 60
 APP_ID = "936619743392459"
 LISTNR_ENDPOINT = "https://bff.listnr.tech/backend/user/getInfoYT"
+QUICKSAVE_ENDPOINT = "https://quicksave.my/api/info"
+QUICKSAVE_HEADERS = {
+    "accept": "*/*",
+    "content-type": "application/json",
+    "origin": "https://quicksave.my",
+    "referer": "https://quicksave.my/",
+    "user-agent": "Mozilla/5.0 (Linux; Android 13) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120 Mobile Safari/537.36",
+}
+# Both resolvers run together; the first usable answer wins. One slow source
+# can no longer hold the whole request.
+RESOLVE_BUDGET_SECONDS = 9.0
 LISTNR_HEADERS = {
     "accept": "application/json",
     "content-type": "application/json",
@@ -263,7 +274,6 @@ class InstagramSession:
         bio = ""
         for candidate in (
             embedded.get("biography"),
-            extract_og_bio(decode_entities(meta.group(1))) if meta else "",
             extract_html_bio(html),
         ):
             text = (candidate or "").strip()
@@ -336,6 +346,86 @@ class InstagramSession:
             "url": url.strip(),
             "thumb": thumb.strip() if isinstance(thumb, str) else "",
         }
+
+    async def quicksave_video(self, post_url: str) -> dict[str, Any]:
+        """Second resolver, raced against listnr. Same shape, same checks."""
+        try:
+            r = await self.client.post(
+                QUICKSAVE_ENDPOINT,
+                headers=QUICKSAVE_HEADERS,
+                json={"url": post_url},
+                timeout=httpx.Timeout(RESOLVE_BUDGET_SECONDS),
+            )
+        except httpx.HTTPError as exc:
+            raise HTTPException(502, "network") from exc
+        if r.status_code in (429, 403):
+            raise HTTPException(429, "rate")
+        if r.status_code == 404:
+            raise HTTPException(404, "missing")
+        if r.status_code != 200:
+            raise HTTPException(502, "upstream")
+        try:
+            payload = r.json()
+        except Exception as exc:
+            raise HTTPException(502, "upstream") from exc
+        formats = payload.get("formats") if isinstance(payload, dict) else None
+        if not isinstance(formats, list):
+            raise HTTPException(404, "empty")
+        best = ""
+        best_height = -1
+        for item in formats:
+            if not isinstance(item, dict):
+                continue
+            if str(item.get("type") or "").strip().lower() != "video":
+                continue
+            url = item.get("url")
+            if not isinstance(url, str) or not url.strip():
+                continue
+            try:
+                height = int(item.get("height") or 0)
+            except (TypeError, ValueError):
+                height = 0
+            if height > best_height:
+                best, best_height = url.strip(), height
+        if not best:
+            raise HTTPException(404, "empty")
+        thumb = ""
+        if isinstance(payload, dict):
+            raw_thumb = payload.get("thumbnail") or payload.get("thumb")
+            thumb = raw_thumb.strip() if isinstance(raw_thumb, str) else ""
+        return {"url": best, "thumb": thumb}
+
+    async def resolve_video(self, post_url: str) -> tuple[dict[str, Any], str, int]:
+        """Race listnr and quicksave; first usable answer wins, loser cancelled."""
+        started = time.monotonic()
+        tasks = {
+            asyncio.create_task(self.listnr_video(post_url)): "listnr",
+            asyncio.create_task(self.quicksave_video(post_url)): "quicksave",
+        }
+        errors: dict[str, HTTPException] = {}
+        pending = set(tasks)
+        try:
+            while pending:
+                left = RESOLVE_BUDGET_SECONDS - (time.monotonic() - started)
+                if left <= 0:
+                    break
+                done, pending = await asyncio.wait(
+                    pending, timeout=left, return_when=asyncio.FIRST_COMPLETED
+                )
+                for task in done:
+                    name = tasks[task]
+                    if task.cancelled():
+                        continue
+                    exc = task.exception()
+                    if exc is None:
+                        elapsed = int((time.monotonic() - started) * 1000)
+                        return task.result(), name, elapsed
+                    errors[name] = exc if isinstance(exc, HTTPException) else HTTPException(502, "upstream")
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+        raise errors.get("listnr") or errors.get("quicksave") or HTTPException(504, "timeout")
 
     async def _ig_get(self, url: str, referer: str, mobile: bool = False) -> dict[str, Any] | None:
         try:
@@ -674,16 +764,7 @@ def extract_html_bio(html: str) -> str:
             bio = unescape_ig(match.group(1))
             if bio and not is_generic_bio(bio) and not is_profile_stats_text(bio):
                 return bio
-    meta = re.search(r'name="description" content="([^"]*)"', html or "")
-    if meta:
-        bio = extract_og_bio(meta.group(1))
-        if bio:
-            return bio
-    og = re.search(r'property="og:description" content="([^"]*)"', html or "")
-    if og:
-        bio = extract_og_bio(og.group(1))
-        if bio:
-            return bio
+    # No meta/description fallback: Instagram's share sentence is never a bio.
     return ""
 
 
@@ -1140,7 +1221,13 @@ async def expand_share(raw: str) -> str:
     return current
 
 
-def pack_listnr(video: dict[str, Any], shortcode: str, source: str) -> dict[str, Any]:
+def pack_listnr(
+    video: dict[str, Any],
+    shortcode: str,
+    source: str,
+    resolver: str = "listnr",
+    elapsed_ms: int = 0,
+) -> dict[str, Any]:
     url = video["url"]
     if not host_ok(url):
         raise HTTPException(502, "upstream")
@@ -1166,6 +1253,8 @@ def pack_listnr(video: dict[str, Any], shortcode: str, source: str) -> dict[str,
             "ext": "mp4",
         }],
         "source": source,
+        "resolver": resolver,
+        "elapsed_ms": elapsed_ms,
     }
 
 
@@ -1175,8 +1264,8 @@ async def resolve(payload: ResolveIn, request: Request):
     hit_rate(client_ip(request))
     url = await expand_share(payload.url)
     shortcode = parse_shortcode(url)
-    video = await ig.listnr_video(f"https://www.instagram.com/reel/{shortcode}/")
-    return pack_listnr(video, shortcode, url)
+    video, resolver, elapsed = await ig.resolve_video(f"https://www.instagram.com/reel/{shortcode}/")
+    return pack_listnr(video, shortcode, url, resolver=resolver, elapsed_ms=elapsed)
 
 
 @app.post("/api/profile")
