@@ -291,17 +291,24 @@ class InstagramSession:
         if not avatar and pic:
             avatar = decode_entities(pic.group(1))
         uid = embedded.get("pk") or extract_html_user_id(html) or extract_html_user_id(decoded)
-        followers = embedded.get("follower_count")
-        following = embedded.get("following_count")
-        media = embedded.get("media_count")
+        def positive(value: Any) -> int | None:
+            try:
+                number = int(value)  # type: ignore[arg-type]
+            except (TypeError, ValueError):
+                return None
+            return number if number > 0 else None
+
+        followers = positive(embedded.get("follower_count")) or positive(counts["followers"])
+        following = positive(embedded.get("following_count")) or positive(counts["following"])
+        media = positive(embedded.get("media_count")) or positive(counts["posts"])
         return {
             "username": embedded.get("username") or username,
             "full_name": embedded.get("full_name") or name,
             "biography": bio,
             "profile_pic_url_hd": avatar,
-            "follower_count": followers if followers is not None else counts["followers"],
-            "following_count": following if following is not None else counts["following"],
-            "media_count": media if media is not None else counts["posts"],
+            "follower_count": followers,
+            "following_count": following,
+            "media_count": media,
             "id": uid,
             "pk": uid,
             "is_private": embedded.get("is_private"),

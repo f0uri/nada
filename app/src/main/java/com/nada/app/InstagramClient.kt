@@ -642,9 +642,10 @@ class InstagramClient {
 
     private fun profileCount(user: JSONObject, edgeKey: String, field: String): Any {
         val edgeCount = user.optJSONObject(edgeKey)?.opt("count")
-        if (edgeCount != null && edgeCount != JSONObject.NULL) return edgeCount
+        if ((edgeCount as? Number)?.toLong()?.let { it > 0L } == true) return edgeCount as Any
         val directCount = user.opt(field)
-        return directCount?.takeUnless { it == JSONObject.NULL } ?: JSONObject.NULL
+        if ((directCount as? Number)?.toLong()?.let { it > 0L } == true) return directCount as Any
+        return JSONObject.NULL
     }
 
     private fun packProfile(user: JSONObject): JSONObject {
@@ -851,10 +852,16 @@ class InstagramClient {
                 break
             }
         }
+        // A count is only a count when it is positive: an absent or zero field
+        // must never print 0 in the card. The page's share sentence is the
+        // second source, and an unknown count stays hidden.
         fun pick(key: String, fallback: Any?): Any {
             val value = embedded?.opt(key)
-            if (value != null && value != JSONObject.NULL) return value
-            return fallback?.takeUnless { it == JSONObject.NULL } ?: JSONObject.NULL
+            val direct = (value as? Number)?.toLong() ?: 0L
+            if (direct > 0L) return value as Any
+            val other = (fallback as? Number)?.toLong() ?: 0L
+            if (other > 0L) return fallback as Any
+            return JSONObject.NULL
         }
         val avatar = embedded?.optString("profile_pic_url").orEmpty().ifBlank { hd.ifBlank { pic } }
         return JSONObject()

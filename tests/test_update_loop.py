@@ -272,13 +272,13 @@ def test_protected_files_untouched():
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_92():
+def test_version_bumped_to_93():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 92" in gradle
-    assert 'versionName = "1.92"' in gradle
+    assert "versionCode = 93" in gradle
+    assert 'versionName = "1.93"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.92"
-    assert manifest["versionCode"] == 92
+    assert manifest["version"] == "1.93"
+    assert manifest["versionCode"] == 93
 
 
 def test_signing_credentials_are_not_in_the_repository():
@@ -463,7 +463,9 @@ def test_profile_lookup_recovers_bio_posts_and_unicode_text():
     for count in ("follower_count", "following_count", "media_count"):
         assert count in merge
     assert "profileCount(user, \"edge_followed_by\", \"follower_count\")" in ic
-    assert "directCount?.takeUnless { it == JSONObject.NULL }" in ic
+    # 1.93: a count is only shown when it is positive; absent or zero stays hidden.
+    assert "it > 0L" in ic
+    assert "0===Number(e[1])" in read(ROOT / "app" / "src" / "main" / "assets" / "app.js")
 
 
 # ---------------------------------------------------------------------------
