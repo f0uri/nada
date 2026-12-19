@@ -770,6 +770,7 @@ class InstagramClient {
         // A failed attempt must never replace a page that did answer.
         var best = ""
         var bestScore = 0
+        val bodies = mutableListOf<String>()
         var rateLimited = false
         var lastBody = ""
         for (agent in listOf(UA, DESKTOP_UA)) {
@@ -804,7 +805,8 @@ class InstagramClient {
             } catch (_: IOException) {
                 // Try the next user agent.
             }
-            if (bestScore >= 3) break
+            bodies.add(body)
+            if (bestScore >= 3 && extractPagePosts(body).length() > 0) break
         }
         if (best.isBlank()) {
             if (rateLimited) throw ApiException(429, "rate")
@@ -868,7 +870,7 @@ class InstagramClient {
             .put("is_business_account", embedded?.opt("is_business_account") ?: JSONObject.NULL)
             .put("is_professional_account", embedded?.opt("is_professional_account") ?: JSONObject.NULL)
             .put("bio_links", embedded?.optJSONArray("bio_links") ?: JSONArray())
-            .put("_page_posts", extractPagePosts(raw))
+            .put("_page_posts", mergePagePosts(if (bodies.isEmpty()) listOf(raw) else bodies))
             .put("id", userId)
             .put("pk", userId)
     }
@@ -915,7 +917,7 @@ class InstagramClient {
     private fun extractPagePosts(html: String): JSONArray {
         val out = JSONArray()
         val seen = mutableSetOf<String>()
-        for (chunk in html.split("\"__typename\":\"XIGPolaris").drop(1)) {
+        for (chunk in Regex("\"__typename\":\"(?:XIGPolaris|GraphImage|GraphVideo|GraphSidecar)").split(html).drop(1)) {
             val code = Regex("\"code\":\"([A-Za-z0-9_-]{5,20})\"").find(chunk)?.groupValues?.get(1) ?: continue
             if (Regex("^[a-z]{2}_[A-Z]{2}$").matches(code)) continue
             if (!seen.add(code)) continue
@@ -926,16 +928,39 @@ class InstagramClient {
                 mediaType == 8 -> "carousel"
                 else -> "photo"
             }
-            val preview = Regex("\"display_uri\":\"((?:\\\\.|[^\"\\\\])*)\"").find(chunk)?.groupValues?.get(1)
-                ?.let { unescapeJson(it) }.orEmpty()
+            val preview = (
+                Regex("\"display_uri\":\"((?:\\\\.|[^\"\\\\])*)\"").find(chunk)
+                    ?: Regex("\"display_url\":\"((?:\\\\.|[^\"\\\\])*)\"").find(chunk)
+                )?.groupValues?.get(1)?.let { unescapeJson(it) }.orEmpty()
+            val caption = Regex("\"caption\":\\{\"text\":\"((?:\\\\.|[^\"\\\\])*)\"").find(chunk)
+                ?.groupValues?.get(1)?.let { unescapeJson(it) }?.trim()?.take(400).orEmpty()
+            val files = Regex("\"carousel_media_count\":(\\d+)").find(chunk)?.groupValues?.get(1)?.toIntOrNull()
             out.put(
                 JSONObject()
                     .put("shortcode", code)
                     .put("kind", kind)
-                    .put("preview", if (preview.isNotBlank() && hostOk(preview)) signUrl(preview) else JSONObject.NULL),
+                    .put("preview", if (preview.isNotBlank() && hostOk(preview)) signUrl(preview) else JSONObject.NULL)
+                    .put("caption", caption)
+                    .put("files", files ?: 1),
             )
         }
         return out
+    }
+
+    /** Union of the posts found on every page variant, first sighting wins. */
+    private fun mergePagePosts(bodies: List<String>): JSONArray {
+        val merged = JSONArray()
+        val seen = mutableSetOf<String>()
+        for (body in bodies) {
+            val found = extractPagePosts(body)
+            for (i in 0 until found.length()) {
+                val item = found.optJSONObject(i) ?: continue
+                val code = item.optString("shortcode")
+                if (code.isBlank() || !seen.add(code)) continue
+                merged.put(item)
+            }
+        }
+        return merged
     }
 
     private fun profileMetaContent(html: String, propertyName: String): String {

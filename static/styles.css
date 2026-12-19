@@ -1194,3 +1194,11 @@ html[dir="rtl"] .field input { text-align: right; }
 /* Player takes the media's own ratio, so common videos get no letterbox bands. */
 .slide img, .slide video { object-fit: contain; }
 @media (orientation: landscape) { .stage-media { align-items: center; } .slide { max-height: 74vh; } }
+
+/* 1.92 — posts grid states: empty note, paging note, failed tile, busy tile. */
+.grid-note { margin: 10px 2px 0; font-size: 12px; line-height: 1.5; color: var(--muted); text-align: center; }
+.grid-item .grid-bad { position: absolute; inset: 0; display: grid; place-items: center; font-size: 11.5px; font-weight: 600; color: #fff; background: rgba(140, 60, 40, 0.72); font-style: normal; }
+.grid-item .grid-bad[hidden] { display: none; }
+.grid-item.busy { opacity: 0.55; }
+.grid-item.busy::after { content: ""; position: absolute; inset: 0; background: linear-gradient(100deg, transparent 30%, rgba(255,255,255,0.35) 50%, transparent 70%); animation: gridSweep 1.1s linear infinite; }
+@keyframes gridSweep { from { transform: translateX(-100%); } to { transform: translateX(100%); } }

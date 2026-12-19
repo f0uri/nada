@@ -226,6 +226,7 @@ class InstagramSession:
         best_score = 0
         rate_limited = False
         last_body = ""
+        bodies: list[str] = []
         for agent in (UA, DESKTOP_UA):
             try:
                 response = await self.client.get(
@@ -246,9 +247,12 @@ class InstagramSession:
             score = 3 if extract_page_profile(body) else (
                 2 if re.search(r'property="og:title"', body) else 0
             )
+            bodies.append(body)
             if score > best_score:
                 best_score, best = score, body
-            if best_score >= 3:
+            # Only stop early when this page also carries the post grid: the
+            # other user-agent page is often the one that has it.
+            if best_score >= 3 and extract_page_posts(body):
                 break
         if not best:
             if rate_limited:
@@ -307,7 +311,7 @@ class InstagramSession:
             "is_business_account": embedded.get("is_business_account"),
             "is_professional_account": embedded.get("is_professional_account"),
             "bio_links": embedded.get("bio_links") or [],
-            "_page_posts": extract_page_posts(html),
+            "_page_posts": merge_page_posts([extract_page_posts(b) for b in bodies] or [extract_page_posts(html)]),
         }
 
 
@@ -836,12 +840,21 @@ def extract_page_profile(html: str) -> dict[str, Any]:
     }
 
 
+POST_NODE_RE = r'"__typename":"(?:XIGPolaris|GraphImage|GraphVideo|GraphSidecar)'
+
+
 def extract_page_posts(html: str) -> list[dict[str, Any]]:
-    """Grid items from the posts Instagram preloads on the profile page."""
+    """Grid items from the posts Instagram preloads on the profile page.
+
+    Two shapes are read: the Relay preload (XIGPolaris*) used by the logged-out
+    desktop page and the older Graph* edges. Each item carries its cover, its
+    kind, the caption and how many files the post has, so the grid can open a
+    post without a second request.
+    """
     source = html or ""
     out: list[dict[str, Any]] = []
     seen: set[str] = set()
-    for chunk in re.split(r'"__typename":"XIGPolaris', source)[1:]:
+    for chunk in re.split(POST_NODE_RE, source)[1:]:
         code = re.search(r'"code":"([A-Za-z0-9_-]{5,20})"', chunk)
         if not code or re.fullmatch(r"[a-z]{2}_[A-Z]{2}", code.group(1)):
             continue
@@ -850,7 +863,11 @@ def extract_page_posts(html: str) -> list[dict[str, Any]]:
             continue
         media_type = re.search(r'"media_type":(\d+)', chunk)
         product = re.search(r'"product_type":"([a-z_]+)"', chunk)
-        preview = re.search(r'"display_uri":"((?:\\.|[^"\\])*)"', chunk)
+        preview = re.search(r'"display_uri":"((?:\\.|[^"\\])*)"', chunk) or re.search(
+            r'"display_url":"((?:\\.|[^"\\])*)"', chunk
+        )
+        caption = re.search(r'"caption":\{"text":"((?:\\.|[^"\\])*)"', chunk)
+        files = re.search(r'"carousel_media_count":(\d+)', chunk)
         kind = "photo"
         if (product and product.group(1) == "clips") or (media_type and media_type.group(1) == "2"):
             kind = "reel"
@@ -864,8 +881,28 @@ def extract_page_posts(html: str) -> list[dict[str, Any]]:
             uri = unescape_ig(preview.group(1))
             item["preview"] = sign_url(uri) if host_ok(uri) else None
         item["kind"] = kind
+        if caption:
+            text = unescape_ig(caption.group(1)).strip()
+            if text:
+                item["caption"] = text[:400]
+        if files:
+            item["files"] = int(files.group(1))
         seen.add(shortcode)
         out.append(item)
+    return out
+
+
+def merge_page_posts(groups: list[list[dict[str, Any]]]) -> list[dict[str, Any]]:
+    """Union of the posts found on every page variant, first sighting wins."""
+    out: list[dict[str, Any]] = []
+    seen: set[str] = set()
+    for group in groups:
+        for item in group or []:
+            code = item.get("shortcode")
+            if not code or code in seen:
+                continue
+            seen.add(code)
+            out.append(item)
     return out
 
 
