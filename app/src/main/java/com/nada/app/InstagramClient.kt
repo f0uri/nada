@@ -771,6 +771,7 @@ class InstagramClient {
         var best = ""
         var bestScore = 0
         val bodies = mutableListOf<String>()
+        var hasPosts = false
         var rateLimited = false
         var lastBody = ""
         for (agent in listOf(UA, DESKTOP_UA)) {
@@ -792,6 +793,8 @@ class InstagramClient {
                     val body = response.body?.string().orEmpty()
                     if (body.isBlank()) return@use
                     lastBody = body
+                    bodies.add(body)
+                    if (extractPagePosts(body).length() > 0) hasPosts = true
                     val score = when {
                         extractPageProfile(body) != null -> 3
                         profileMetaContent(decodeEntities(body), "og:title").isNotBlank() -> 2
@@ -805,8 +808,7 @@ class InstagramClient {
             } catch (_: IOException) {
                 // Try the next user agent.
             }
-            bodies.add(body)
-            if (bestScore >= 3 && extractPagePosts(body).length() > 0) break
+            if (bestScore >= 3 && hasPosts) break
         }
         if (best.isBlank()) {
             if (rateLimited) throw ApiException(429, "rate")
