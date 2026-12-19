@@ -10,8 +10,8 @@ android {
         applicationId = "com.nada.app"
         minSdk = 26
         targetSdk = 36
-        versionCode = 89
-        versionName = "1.89"
+        versionCode = 90
+        versionName = "1.90"
         multiDexEnabled = true
 
         // The key that signs the media URLs the app hands out. It used to be a literal in

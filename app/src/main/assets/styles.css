@@ -931,17 +931,24 @@ html[dir="ltr"] .circle svg { transform: scaleX(-1); }
 }
 
 .loader {
-  position: absolute; inset: 0;
+  position: fixed;
+  inset: auto 0 84px;
   z-index: 8;
   display: none;
-  place-items: center; align-content: center; gap: 14px;
-  background: rgba(239, 230, 218, 0.55);
-  backdrop-filter: blur(18px);
+  align-items: center; justify-content: center; gap: 8px;
+  width: max-content;
+  max-width: calc(100% - 44px);
+  margin: 0 auto;
+  padding: 8px 14px;
+  border-radius: 999px;
+  background: var(--stat);
+  box-shadow: inset 0 0 0 1px var(--line), 0 10px 24px rgba(90, 60, 40, 0.12);
   color: var(--muted);
-  font-size: 14px;
+  font-size: 12.5px;
+  pointer-events: none;
 }
 .loader.on {
-  display: grid;
+  display: flex;
 }
 .dew {
   width: 22px; height: 22px; border-radius: 50%;

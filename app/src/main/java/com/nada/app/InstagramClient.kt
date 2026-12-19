@@ -731,10 +731,14 @@ class InstagramClient {
     }
 
     private fun profileUserFromHtml(username: String): JSONObject {
-        var raw = ""
-        var embedded: JSONObject? = null
+        // The mobile page is the source that works from a phone; the desktop page
+        // is an optional enrichment that carries the embedded profile object.
+        // A failed attempt must never replace a page that did answer.
+        var best = ""
+        var bestScore = 0
         var rateLimited = false
-        for (agent in listOf(DESKTOP_UA, UA)) {
+        var lastBody = ""
+        for (agent in listOf(UA, DESKTOP_UA)) {
             val request = Request.Builder()
                 .url("https://www.instagram.com/$username/")
                 .header("User-Agent", agent)
@@ -752,25 +756,30 @@ class InstagramClient {
                     if (!response.isSuccessful) return@use
                     val body = response.body?.string().orEmpty()
                     if (body.isBlank()) return@use
-                    // The desktop page embeds the profile object; the mobile page
-                    // often carries the meta tags only, so keep looking for it.
-                    val found = extractPageProfile(body)
-                    if (found != null) {
-                        raw = body
-                        embedded = found
-                    } else if (raw.isBlank()) {
-                        raw = body
+                    lastBody = body
+                    val score = when {
+                        extractPageProfile(body) != null -> 3
+                        profileMetaContent(decodeEntities(body), "og:title").isNotBlank() -> 2
+                        else -> 0
+                    }
+                    if (score > bestScore) {
+                        bestScore = score
+                        best = body
                     }
                 }
             } catch (_: IOException) {
                 // Try the next user agent.
             }
-            if (embedded != null) break
+            if (bestScore >= 3) break
         }
-        if (raw.isBlank()) {
+        if (best.isBlank()) {
             if (rateLimited) throw ApiException(429, "rate")
-            throw ApiException(404, "missing")
+            val wall = lastBody.isNotBlank() &&
+                (lastBody.contains("/accounts/login") || lastBody.contains("Create an account or log in", ignoreCase = true))
+            throw ApiException(404, if (wall) "blocked" else "missing")
         }
+        val raw = best
+        val embedded = extractPageProfile(raw)
         val html = decodeEntities(raw)
         val pic = profileMetaContent(html, "og:image")
         val title = profileMetaContent(html, "og:title")
@@ -780,6 +789,10 @@ class InstagramClient {
             .find(raw)?.groupValues?.get(1)?.let { normalizeProfileText(it) }.orEmpty()
         val userId = embedded?.optString("pk").orEmpty().ifBlank { extractHtmlProfileUserId(raw) }
         if (pic.isBlank() && hd.isBlank() && title.isBlank() && userId.isBlank() && embedded == null) {
+            // Instagram answered with a login wall rather than a profile.
+            if (raw.contains("/accounts/login") || raw.contains("Create an account or log in", ignoreCase = true)) {
+                throw ApiException(404, "blocked")
+            }
             throw ApiException(404, "missing")
         }
         val name = normalizeProfileText(title)

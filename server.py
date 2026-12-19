@@ -208,8 +208,14 @@ class InstagramSession:
         return None
 
     async def profile_from_html(self, username: str) -> dict[str, Any]:
-        page = None
-        for agent in (DESKTOP_UA, UA):
+        # The mobile page is the source that answers from a phone; the desktop page
+        # is optional enrichment that carries the embedded profile object. A failed
+        # attempt never replaces a page that did answer.
+        best = ""
+        best_score = 0
+        rate_limited = False
+        last_body = ""
+        for agent in (UA, DESKTOP_UA):
             try:
                 response = await self.client.get(
                     f"https://www.instagram.com/{username}/",
@@ -218,17 +224,27 @@ class InstagramSession:
             except httpx.HTTPError:
                 continue
             if response.status_code == 429:
-                raise HTTPException(429, "rate")
+                rate_limited = True
+                continue
             if response.status_code >= 400:
                 continue
-            page = response
-            # The desktop page carries the profile object; the mobile page often
-            # only carries the meta tags, so keep looking when it is missing.
-            if extract_page_profile(response.text or ""):
+            body = response.text or ""
+            if not body:
+                continue
+            last_body = body
+            score = 3 if extract_page_profile(body) else (
+                2 if re.search(r'property="og:title"', body) else 0
+            )
+            if score > best_score:
+                best_score, best = score, body
+            if best_score >= 3:
                 break
-        if page is None:
-            raise HTTPException(404, "missing")
-        html = page.text or ""
+        if not best:
+            if rate_limited:
+                raise HTTPException(429, "rate")
+            wall = bool(last_body) and (is_login_wall(last_body) or "/accounts/login" in last_body)
+            raise HTTPException(404, "blocked" if wall else "missing")
+        html = best
         decoded = decode_entities(html)
         embedded = extract_page_profile(html)
         pic = re.search(r'property="og:image" content="([^"]+)"', decoded)
@@ -236,7 +252,8 @@ class InstagramSession:
         desc = re.search(r'property="og:description" content="([^"]*)"', decoded)
         meta = re.search(r'name="description" content="([^"]*)"', decoded)
         if not pic and not title and not embedded:
-            raise HTTPException(404, "blocked" if is_login_wall(html) else "missing")
+            wall = is_login_wall(html) or "/accounts/login" in html
+            raise HTTPException(404, "blocked" if wall else "missing")
         raw_title = decode_entities(title.group(1)) if title else ""
         name = re.sub(r"\s*[•·].*$", "", raw_title)
         name = re.sub(r"\s*\(@?[^)]*\)\s*", "", name)

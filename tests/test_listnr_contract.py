@@ -1,5 +1,6 @@
 """Offline contract tests for the listnr-only resolver (no live Instagram calls)."""
 import json
+import asyncio
 import os
 import re
 from pathlib import Path
@@ -234,6 +235,42 @@ def test_profile_page_object_carries_identity_bio_links_and_posts():
     assert packed["verified"] is False and packed["private"] is False
     assert packed["user_id"] == "223487018"
     assert len(packed["posts"]) == 2
+
+
+LOGIN_WALL_HTML = '<html><head><title>Login</title></head><body>Create an account or log in to Instagram <a href="/accounts/login/?next=/x/">login</a></body></html>'
+
+
+class FakePage:
+    def __init__(self, status_code, text):
+        self.status_code = status_code
+        self.text = text
+
+
+def test_mobile_page_survives_a_desktop_login_wall(monkeypatch):
+    """The mobile page answered before; a failed desktop attempt must not replace it."""
+    async def fake_get(url, headers=None, **kwargs):
+        agent = (headers or {}).get("User-Agent", "")
+        if agent == server.DESKTOP_UA:
+            return FakePage(200, LOGIN_WALL_HTML)
+        return FakePage(200, PROFILE_PAGE_HTML)
+
+    monkeypatch.setattr(server.ig.client, "get", fake_get)
+    user = asyncio.run(server.ig.profile_from_html("rg.fj"))
+    assert user["username"] == "rg.fj"
+    assert user["follower_count"] == 12_671
+    assert user["media_count"] == 3
+    assert user["biography"].startswith("\u064a\u0627\u0631\u0628")
+
+
+def test_a_login_wall_is_reported_as_blocked_not_missing(monkeypatch):
+    async def fake_get(url, headers=None, **kwargs):
+        return FakePage(200, LOGIN_WALL_HTML)
+
+    monkeypatch.setattr(server.ig.client, "get", fake_get)
+    with pytest.raises(server.HTTPException) as excinfo:
+        asyncio.run(server.ig.profile_from_html("cristiano"))
+    assert excinfo.value.status_code == 404
+    assert excinfo.value.detail == "blocked"
 
 
 def test_no_old_resolve_references_remain():
