@@ -13,6 +13,23 @@ android {
         versionCode = 86
         versionName = "1.86"
         multiDexEnabled = true
+
+        // The key that signs the media URLs the app hands out. It used to be a literal in
+        // InstagramClient.kt, in a public repository. It arrives from the environment
+        // (NADA_IG_SECRET in CI, from the repository secret of the same name); a local build
+        // can pass -Pnada.igSecret=... instead.
+        val igSecret = System.getenv("NADA_IG_SECRET")
+            ?: (project.findProperty("nada.igSecret") as String?)
+            ?: ""
+        if (igSecret.isBlank()) {
+            logger.warn("NADA_IG_SECRET is not set: the media tokens will be signed with an empty key.")
+        }
+        val escaped = igSecret.replace("\\", "\\\\").replace("\"", "\\\"")
+        buildConfigField("String", "IG_SECRET", "\"$escaped\"")
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     signingConfigs {

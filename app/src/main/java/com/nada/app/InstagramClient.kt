@@ -29,7 +29,8 @@ import javax.crypto.spec.SecretKeySpec
  * separate feature and no media URL is extracted from profile/feed/story data.
  */
 class InstagramClient {
-    private val secret = "nada-dew-glass-2026".toByteArray(StandardCharsets.UTF_8)
+    // The signing key lives in BuildConfig (NADA_IG_SECRET in CI), never in the source.
+    private val secret = BuildConfig.IG_SECRET.toByteArray(StandardCharsets.UTF_8)
     private val cookieStore = mutableMapOf<String, Cookie>()
     private val client = OkHttpClient.Builder()
         .followRedirects(true)
