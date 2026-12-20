@@ -35,7 +35,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var authWeb: WebView
     private lateinit var server: NadaServer
     private lateinit var adSlot: FrameLayout
-    private val instagram = InstagramClient()
+    private val instagram = InstagramClient(this)
     private var banner: BannerAds? = null
     private var bannerFromJs = true
     private var pageReady = false
@@ -54,7 +54,6 @@ class MainActivity : AppCompatActivity() {
 
         server = NadaServer(this, instagram)
         runCatching { server.start() }
-        Thread { instagram.warmSession() }.start()
 
         CookieManager.getInstance().setAcceptCookie(false)
         CookieManager.getInstance().setAcceptThirdPartyCookies(web, false)

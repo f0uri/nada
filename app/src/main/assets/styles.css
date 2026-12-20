@@ -1208,3 +1208,28 @@ html[dir="rtl"] .field input { text-align: right; }
 .stories-source { margin: 8px 2px 0; font-size: 11.5px; line-height: 1.5; color: var(--soft); text-align: center; }
 .source-row { display: flex; flex-wrap: wrap; gap: 8px; justify-content: center; margin: 8px 0 0; }
 .source-row .source-btn { padding: 7px 12px; font-size: 11.5px; min-height: 32px; }
+
+/* 1.95 — the account card's own states: not found, private, paused, error. */
+.state-card { padding: 22px 16px 22px; margin-bottom: 6px; }
+.state-avatar {
+  width: 64px; height: 64px; border-radius: 50%;
+  object-fit: cover; display: block; margin: 0 auto 8px;
+  background: #ddd4c8;
+  box-shadow: 0 8px 20px rgba(90, 60, 40, 0.12);
+  border: 2px solid rgba(255, 255, 255, 0.7);
+}
+.state-name { font-size: 15.5px; font-weight: 600; margin: 0 0 2px; }
+.state-handle { color: var(--muted); font-size: 12.5px; margin: 0 0 12px; }
+.state-glyph {
+  display: grid; place-items: center;
+  width: 46px; height: 46px; margin: 0 auto 10px;
+  border-radius: 50%;
+  color: var(--accent);
+  background: var(--stat);
+  box-shadow: inset 0 0 0 1px var(--line);
+}
+.state-glyph svg { width: 24px; height: 24px; display: block; }
+.state-title { font-size: 16px; font-weight: 600; margin: 0 0 6px; }
+.state-body { color: var(--muted); font-size: 13px; line-height: 1.6; margin: 0 8px 14px; }
+.state-retry { min-height: 38px; padding: 8px 18px; }
+.state-retry[disabled] { opacity: 0.45; }

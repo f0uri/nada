@@ -21,7 +21,7 @@ import java.io.File
 import java.util.ArrayDeque
 
 class QuickSaveService : Service() {
-    private val instagram = InstagramClient()
+    private val instagram = InstagramClient(this)
     private val jobs = ArrayDeque<SaveJob>()
     private val lock = Any()
     private var working = false
