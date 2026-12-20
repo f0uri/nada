@@ -288,6 +288,14 @@ def test_no_old_resolve_references_remain():
         "graphql/" + "query", "api/" + "graphql", "/" + "embed/", "/api/v1/" + "media/",
         "27128499623469" + "141", "27130156389949" + "648", "10015901848480" + "474", "og:" + "video",
     )
+    # 1.95 reads the profile embed for account metadata only (no media URL is
+    # taken from it), so the embed path is allowed in the profile-lookup source
+    # and in the README that documents it. It stays forbidden everywhere else:
+    # no resolver may ever fetch media from the embed page again.
+    profile_metadata_only = {
+        Path("README.md"),
+        Path("app/src/main/java/com/nada/app/IgProfileLookup.kt"),
+    }
     hits = []
     for path in ROOT.rglob("*"):
         if not path.is_file() or ".git" in path.parts or "__pycache__" in path.parts or path.name == "nada.jks":
@@ -297,6 +305,8 @@ def test_no_old_resolve_references_remain():
         except OSError:
             continue
         for token in forbidden:
+            if token == "/" + "embed/" and path.relative_to(ROOT) in profile_metadata_only:
+                continue
             if token in text:
                 hits.append(f"{path.relative_to(ROOT)}: {token}")
     assert hits == []

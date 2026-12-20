@@ -272,13 +272,13 @@ def test_protected_files_untouched():
     assert protected.isdisjoint(changed), sorted(protected & changed)
 
 
-def test_version_bumped_to_94():
+def test_version_bumped_to_95():
     gradle = read(ROOT / "app" / "build.gradle.kts")
-    assert "versionCode = 94" in gradle
-    assert 'versionName = "1.94"' in gradle
+    assert "versionCode = 95" in gradle
+    assert 'versionName = "1.95"' in gradle
     manifest = json.loads(read(ROOT / "version.json"))
-    assert manifest["version"] == "1.94"
-    assert manifest["versionCode"] == 94
+    assert manifest["version"] == "1.95"
+    assert manifest["versionCode"] == 95
 
 
 def test_signing_credentials_are_not_in_the_repository():
@@ -427,50 +427,67 @@ def test_static_buttons_have_explicit_action_handlers():
     assert 't("profileGrid").addEventListener("click"' in app_js
 
 
-def test_profile_lookup_recovers_bio_posts_and_unicode_text():
-    ic = read(JAVA / "InstagramClient.kt")
-    ig_get = ic.split("private fun igGet(")[1].split("private fun parseUsername(")[0]
-    assert '"x-asbd-id", "359341"' in ig_get
-    assert "catch (_: IOException)" in ig_get
-    profile = ic.split("fun profile(raw: String)")[1].split("fun morePosts(")[0]
-    assert "extractUserBio(resolved).isBlank()" in profile
-    assert "resolved.optString(\"id\").isBlank()" in profile
-    html = ic.split("private fun profileUserFromHtml(")[1].split("private fun mergeProfileUser(")[0]
-    assert "profileMetaContent(html, \"og:description\")" in html
-    assert "extractHtmlProfileBio(raw, normalizedDesc)" in html
-    assert "extractHtmlProfileUserId(raw)" in html
-    assert "profilePage_(\\\\d+)" in html
-    assert "raw_text" in html
-    bio = ic.split("private fun extractUserBio(")[1].split("private fun profileCounts(")[0]
-    assert "biography_with_entities" in bio
-    posts = ic.split("private fun fetchUserPosts(")[1].split("private fun packGridItem(")[0]
-    assert 'api/v1/feed/user/$userId/?$q' in posts
-    assert '"https://www.instagram.com/${user.optString(\"username\")}/"' in posts
-    normalization = ic.split("private fun normalizeProfileText(")[1].split("private fun hostOk(")[0]
-    assert '"windows-1252"' in normalization
-    assert "newDecoder()" in normalization and "decodeEntities" in normalization
-    stats = ic.split("private fun profileCounts(")[1].split("private fun parseCompactNumber(")[0]
-    assert "COUNT_LABELS" in stats and "followers?" in ic and "متابع" in ic and "following" in ic
-    assert "profileCounts(normalizedDesc)" in html
-    assert "isProfileStatsText(biography)" in bio
-    assert "missingStats" in profile and "profileCounts(normalizedDesc)" in html
-    quoted = ic.split("private fun extractOgProfileBio(")[1].split("private fun mergeProfileUser(")[0]
-    assert "isProfileStatsText(quoted)" in quoted
-    assert "isGenericBio(quoted)" in quoted
-    # The stats sentence is stripped before the quoted bio is read.
-    assert quoted.index("profileCounts(parts[0])") < quoted.index("if (quoted.isNotBlank())")
-    merge = ic.split("private fun mergeProfileUser(")[1].split("private fun extractUserBio(")[0]
-    for count in ("follower_count", "following_count", "media_count"):
-        assert count in merge
-    assert "profileCount(user, \"edge_followed_by\", \"follower_count\")" in ic
-    # 1.93: a count is only shown when it is positive; absent or zero stays hidden.
-    assert "it > 0L" in ic
-    assert "0===Number(e[1])" in read(ROOT / "app" / "src" / "main" / "assets" / "app.js")
+def test_profile_lookup_reads_page_and_embed_with_control_checked_states():
+    """1.95 replaced the web_profile_info pipeline: the page is read as the
+    crawler, the embed is the fallback, and a miss is only a verdict when the
+    route still passes the control lookups."""
+    lookup = read(JAVA / "IgProfileLookup.kt")
 
+    # Every value Meta controls lives in the config object, not inline.
+    for line in (
+        'const val SJS_ATTR = "data-sjs"',
+        'const val KEY_PROFILE = "xig_user_by_igid_v2"',
+        'const val KEY_TIMELINE = "polaris_timeline_connection"',
+        'const val KEY_CONTEXT_JSON = "contextJSON"',
+        "const val UA_PROFILE =",
+        "const val UA_EMBED =",
+        "const val MIN_GAP_MS = 3_000L",
+        "const val COOLDOWN_BASE_MS",
+        "const val COOLDOWN_MAX_MS",
+    ):
+        assert line in lookup, line
 
-# ---------------------------------------------------------------------------
-# 1.72: the WebView fits the fixed 402px UI to the screen (no zoomed page)
-# ---------------------------------------------------------------------------
+    # The page parse reads the data-sjs blocks for the record and its posts.
+    parse_page = lookup.split("private fun parsePage(")[1].split("private fun parseEmbed(")[0]
+    assert "findRecord(html, IgProfileConfig.KEY_PROFILE)" in parse_page
+    assert "findRecord(html, IgProfileConfig.KEY_TIMELINE)" in parse_page
+    assert "sjsBlocks" in lookup
+    assert "IgProfileConfig.SJS_ATTR" in lookup
+
+    # The embed parse reads the escaped contextJSON, and a null context is the
+    # not-found signal.
+    parse_embed = lookup.split("private fun parseEmbed(")[1].split("private fun contextValue(")[0]
+    assert 'if (value == "null") return Parsed(JSONObject(), STATE_NOT_FOUND)' in parse_embed
+    assert "contextValue(html)" in parse_embed
+    context_value = lookup.split("private fun contextValue(")[1].split("private fun closingQuote(")[0]
+    assert "IgProfileConfig.KEY_CONTEXT_JSON" in context_value
+    assert "html.indexOf(marker, from)" in context_value
+
+    # A miss is only reported after the control lookups pass; otherwise unknown.
+    not_found = lookup.split("private fun notFound(")[1].split("private fun controlPasses(")[0]
+    assert "controlPasses(route)" in not_found
+    assert "STATE_UNKNOWN" in not_found
+    control = lookup.split("private fun controlPasses(")[1].split("private fun probe(")[0]
+    assert "IgProfileConfig.CONTROL_TAKEN" in control
+    assert "IgProfileConfig.CONTROL_FREE" in control
+    assert "Verdict.FOUND && free == Verdict.MISSING" in control
+    assert 'const val STATE_UNKNOWN = "unknown"' in lookup
+    assert "if (controlPasses(pageRoute)) return Result(null, STATE_NOT_FOUND, pageRoute.name)" in lookup
+
+    # Route health: a route that keeps failing rests instead of being retried.
+    usable = lookup.split("private fun usable(")[1]
+    assert "ROUTE_FAILURE_LIMIT" in usable
+    assert "ROUTE_PROBE_EVERY" in usable
+
+    # Impossible names never cost a request.
+    assert "fun isValidUsername(" in lookup
+    assert "InstagramClient.ApiException(400, \"user\")" in lookup
+
+    # The card still gets the bio from structured data only.
+    client = read(JAVA / "InstagramClient.kt")
+    profile = client.split("fun profile(raw: String)")[1].split("fun morePosts(")[0]
+    assert 'user.put("biography", extractUserBio(user))' in profile
+    assert "profileLookup.lookup(username)" in profile
 
 def test_webview_fits_the_page_to_the_screen():
     """1.72: the About page looked zoomed in — content cut off on the sides.
